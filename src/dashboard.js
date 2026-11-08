@@ -647,6 +647,7 @@ function mountDashboard(view) {
   }
 
   function matcherFactory() {
+    /* Obsidian 1.15+: prepareFuzzySearch ignores accents ('cafe' finds 'café') — wanted for vault search. */
     return typeof obsidian.prepareFuzzySearch === 'function' ? q => obsidian.prepareFuzzySearch(q) : null;
   }
 
