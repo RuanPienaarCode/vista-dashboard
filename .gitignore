@@ -10,3 +10,4 @@ _preview/photos.json
 # Build output — regenerated from src/ by ./build.sh; ships as release assets.
 /main.js
 /styles.css
+_preview/shots*/

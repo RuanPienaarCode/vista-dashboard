@@ -1,6 +1,7 @@
 'use strict';
 /* The Reminders card, the "Today, from Rhythm" card and the calendar's event
-   dots, MOUNTED (src/dashboard.js over tests/_fake-dom.cjs) against a stub of
+   dots, MOUNTED (src/dashboard.js and its React screen, src/ui/App.jsx, in
+   happy-dom: tests/_react-env.cjs) against a stub of
    the Rhythm plugin's api that follows the contract exactly
    (tests/_rhythm-api-stub.cjs). What is proved here is data flow: what each
    card says in each Rhythm state, which api calls a tap makes, that a refusal
@@ -12,8 +13,7 @@
 */
 const assert = require('node:assert');
 const obsidian = require('./_stub.cjs');
-const { install } = require('./_fake-dom.cjs');
-install();
+require('./_react-env.cjs');
 const DB = require('../src/dashboard');
 const D = require('../src/dates');
 const { DEFAULT_SETTINGS } = require('../src/constants');
@@ -21,13 +21,14 @@ const { makeRhythm, makeApp, reminder } = require('./_rhythm-api-stub.cjs');
 
 const TODAY = D.todayISO();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const flush = async () => { for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r)); };
+const flush = async () => { for (let i = 0; i < 8; i++) await new Promise(r => setImmediate(r)); };
 
 /* the dashboard's own timers: capture the intervals so the 15s tick can be
    run by hand and nothing keeps the process alive */
 const intervals = [];
 global.setInterval = (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; };
 global.clearInterval = () => {};
+window.setInterval = global.setInterval; window.clearInterval = global.clearInterval;   // happy-dom's window is its own object
 const slowTick = () => intervals.filter(i => i.ms === 15000).pop().fn();
 
 let checks = 0;
@@ -63,7 +64,7 @@ function mount(rhythmPlugin, o) {
   return { ctl, root, app, asked, writes, commands, plugin };
 }
 const text = (root, cls) => { const n = root.querySelector(cls); return n ? n.textContent : null; };
-const buttonTitled = (card, title) => card.querySelectorAll('vs-iconbtn').find(b => b.title === title);
+const buttonTitled = (card, title) => card.querySelectorAll('.vs-iconbtn').find(b => b.title === title);
 const notices = () => obsidian.notices;
 const lastNotice = () => obsidian.notices[obsidian.notices.length - 1];
 
@@ -96,6 +97,7 @@ const lastNotice = () => obsidian.notices[obsidian.notices.length - 1];
 
     /* the calendar: week start from the api, events arrive asynchronously */
     m.root.querySelector('.vs-sub').click();
+    await Promise.resolve();                     // React 18 commits a click's update in a microtask
     eq(m.root.querySelectorAll('.vs-cal-dow').map(n => n.textContent)[0], 'Su', "week starts where Rhythm's api says (Sunday)");
     eq(m.root.querySelectorAll('.has-event').length, 0, 'no event dots until the api answers');
     await flush();
@@ -127,6 +129,7 @@ const lastNotice = () => obsidian.notices[obsidian.notices.length - 1];
     ok(/Pay rates/.test(first.textContent));
     const ref = `rem:0:- [ ] Pay rates`;
     first.querySelector('.vs-rtick').click();
+    await Promise.resolve();
     ok(!/Pay rates/.test(card().textContent), 'the row goes as soon as it is tapped');
     await flush();
     eq(rh.calls.filter(c => c[0] === 'toggle'), [['toggle', ref, { today: TODAY }]], 'toggle(ref, { today }): the row\'s own ref, no re-read first');
@@ -183,6 +186,7 @@ const lastNotice = () => obsidian.notices[obsidian.notices.length - 1];
     await m.ctl.start();
     const rows = () => m.root.querySelector('.vs-rhythm').querySelectorAll('.vs-rrow');
     rows()[0].click();
+    await Promise.resolve();
     ok(rows()[0].classList.contains('is-done'), 'the tick shows at once');
     await flush();
     eq(rh.calls.filter(c => c[0] === 'tick'), [['tick', `pr:${TODAY}:Stretch`, true]], 'practices.tick(row.ref, on)');
@@ -251,7 +255,6 @@ const lastNotice = () => obsidian.notices[obsidian.notices.length - 1];
     const absent = mount(null);
     await absent.ctl.start();
     ok(!absent.root.querySelector('.vs-nudge') && !absent.root.querySelector('.vs-rhythm'), 'absent: neither card is drawn');
-    ok(absent.root.querySelector('.vs-cols').classList.contains('is-hidden') || true);
     absent.ctl.stop();
 
     const off = mount(null, { installed: true });

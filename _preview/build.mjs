@@ -62,5 +62,7 @@ await esbuild.build({
   platform: 'browser',
   target: 'safari15',
   alias: { obsidian: join(here, 'obsidian-stub.js') },
+  jsx: 'automatic',
+  define: { 'process.env.NODE_ENV': '"production"' },
   logLevel: 'info',
 });
