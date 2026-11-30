@@ -1,12 +1,13 @@
 'use strict';
-/* The dashboard: builds the layered shell (photo, particles, veil, glass
-   page), renders each panel from state, and owns search, stats and the
-   background lifecycle for one view. Rendering uses the standard DOM API only
-   so the preview harness runs the same code. */
+/* The dashboard's controller, one per view: it owns the state, search, stats,
+   the Rhythm / Budget / Tasks reads and their races, the background and the
+   effect, and what every tap does. React and Chakra UI v3 draw it
+   (src/ui/App.jsx, mounted by src/ui/mount.jsx); each render*() below tells
+   the screen to draw again from `state`, which it reads through
+   useSyncExternalStore. The preview harness runs the same code. */
 
 const obsidian = require('obsidian');
 const { Notice, Platform, Menu } = obsidian;
-const { el, icon, button, clear } = require('./dom');
 const D = require('./dates');
 const S = require('./search');
 const { computeStats, fmtNum, fmtBytes } = require('./stats');
@@ -146,18 +147,29 @@ function dropSettled(pending, snapshot) {
   for (const [name, entry] of snapshot) if (pending.get(name) === entry) pending.delete(name);
 }
 
+/* Light or dark, as Obsidian has it: the body's theme class. Only the plain
+   look reads it (its status inks); the glass is the same in both. */
+function readDark() {
+  return typeof document !== 'undefined' && !!document.body && !!document.body.classList && document.body.classList.contains('theme-dark');
+}
+
+/* The pane's width, not the window's, decides the layout (a narrow split on
+   a wide screen is narrow). 0 means not measured yet (a hidden leaf, the
+   test DOM): treated as wide. */
+const NARROW_MAX = 760;
+const MID_MAX = 1000;
+
 function mountDashboard(view) {
   const plugin = view.plugin;
   const app = plugin.app;
   const root = view.contentEl;
-  root.classList.add('vs-app');
   const settings = () => plugin.settings;
   const isMobile = !!(Platform && Platform.isMobile);
   const reduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   const sessionSeed = 'open-' + Math.random().toString(36).slice(2);
 
   const state = {
-    query: '', results: [], content: [], sel: -1,
+    query: '', results: [], content: [], sel: -1, resultsOpen: false,
     editing: false, stats: null, statsBusy: false,
     photos: [], photo: null, entries: [],
     rhythm: null, rhythmPending: new Map(),
@@ -165,9 +177,15 @@ function mountDashboard(view) {
     budget: null, budgetBusy: false, budgetQueued: false,
     calEvents: new Map(),
     tasks: null, gym: null, nudge: null, nudgeBusy: false, nudgeQueued: false, weather: null, weatherKey: null, weatherBusy: false, weatherQueued: false, wxOpen: false, hidden: new Set(),
+    /* what the screen draws that used to be classes and inline styles */
+    cols: [], plain: false, dark: readDark(), narrow: false, mid: false, enter: false,
+    bgLayers: [{}, {}], bgFront: -1, dimTop: 0.26, dimBot: 0.55, photoLabel: '',
+    /* a drag in progress: the card (or tile) and the order it is previewing */
+    dragKey: null, dragOrder: null, tileDrag: null, tileLayout: null,
   };
-  let bgLayers = [], bgFront = -1, canvas, veil, page, greetEl, subEl, vaultEl, clockEl;
-  let searchWrap, searchInput, resultsEl, tilesEl, colsEl, footEl, photoLabel, calEl, weatherEl, wxEl, captureEl;
+  /* Nodes the React screen hands back (src/ui/App.jsx): the popups' outside-
+     click checks, focus, the canvas, and the drags read them. */
+  const refs = {};
   let fx = null, searchTimer = null, contentTimer = null, statsTimer = null, rhythmTimer = null, budgetTimer = null, nudgeTimer = null, unsubscribeBudgetApi = null, stopped = false;
   /* Which Budget plugin instance we are subscribed to, and a counter that goes
      up whenever that instance changes: a read that started against the old
@@ -187,94 +205,68 @@ function mountDashboard(view) {
      it if the view closes mid-gesture instead of leaving document-level
      listeners and timers behind. Only one drag runs at a time. */
   let activeDragCancel = null;
+  /* Tiles whose next click must be swallowed: the click that ends a drag, or
+     the tap at the end of a swipe that scrolled the page. */
+  const tileDragged = new Set();
   /* The local calendar day the cards were last drawn for, so the 15s tick
      (and a resume from background) can tell a page left open overnight. */
   let lastRenderDay = D.todayISO();
+  let unmountUi = null, ro = null, mo = null;
+
+  /* ---- the screen subscribes here ---------------------------------------
+     Every render*() below used to rebuild its part of the DOM; now each one
+     tells the screen to draw again from `state`. */
+  const listeners = new Set();
+  let version = 0;
+  function emit() { version++; for (const fn of Array.from(listeners)) fn(); }
+  const subscribe = fn => { listeners.add(fn); return () => listeners.delete(fn); };
+  const snapshot = () => version;
 
   /* ---- shell ------------------------------------------------------------ */
 
+  function onRootMouseDown(e) {
+    if (state.calOpen && !(refs.cal && refs.cal.contains(e.target)) && !(refs.sub && refs.sub.contains(e.target))) toggleCalendar(false);
+    if (state.wxOpen && !(refs.wx && refs.wx.contains(e.target)) && !(refs.weather && refs.weather.contains(e.target))) toggleWeather(false);
+    if (!(refs.searchWrap && refs.searchWrap.contains(e.target))) showResults(false);
+  }
+  function onRootKeyDown(e) {
+    if (e.key !== 'Escape') return;
+    if (state.calOpen) { toggleCalendar(false); if (refs.sub) refs.sub.focus(); }
+    if (state.wxOpen) { toggleWeather(false); if (refs.weather) refs.weather.focus(); }
+  }
+
+  function measure() {
+    const w = root.clientWidth || 0;
+    const narrow = w > 0 && w <= NARROW_MAX, mid = w > 0 && w <= MID_MAX;
+    if (narrow !== state.narrow || mid !== state.mid) { state.narrow = narrow; state.mid = mid; emit(); }
+  }
+
+  function syncTheme() { const d = readDark(); if (d !== state.dark) { state.dark = d; emit(); } }
+
   function buildShell() {
-    clear(root);
-    bgLayers = [el(root, 'div', 'vs-bg'), el(root, 'div', 'vs-bg')];
-    canvas = el(root, 'canvas', 'vs-fx');
-    veil = el(root, 'div', 'vs-veil');
-    const scroll = el(root, 'div', 'vs-scroll');
-    page = el(scroll, 'div', 'vs-page' + (reduced ? '' : ' is-enter'));
-
-    const head = el(page, 'header', 'vs-head');
-    const left = el(head, 'div', 'vs-head-text');
-    greetEl = el(left, 'h1', 'vs-greet');
-    vaultEl = el(left, 'div', 'vs-vault');
-    /* The date sits with the clock, not with the greeting: they answer the
-       same question, and the calendar opens from the one you look at for the
-       time. The vault's name stays on the left, where the identity is. */
-    const right = el(head, 'div', 'vs-head-right');
-    const time = el(right, 'div', 'vs-head-time');
-    clockEl = el(time, 'div', 'vs-clock');
-    subEl = button(time, 'vs-sub', null, () => toggleCalendar());
-    subEl.title = 'Calendar';
-    subEl.setAttribute('aria-haspopup', 'dialog');
-    calEl = el(time, 'div', 'vs-cal is-hidden');
-    calEl.setAttribute('role', 'dialog');
-    calEl.setAttribute('aria-label', 'Calendar');
-    /* Tapping the weather opens the week; refreshing lives inside it. */
-    weatherEl = button(right, 'vs-weather is-hidden', null, () => toggleWeather());
-    weatherEl.title = 'The week ahead';
-    weatherEl.setAttribute('aria-haspopup', 'dialog');
-    wxEl = el(right, 'div', 'vs-wx is-hidden');
-    wxEl.setAttribute('role', 'dialog');
-    wxEl.setAttribute('aria-label', 'Weather this week');
-    root.addEventListener('mousedown', e => { if (state.calOpen && !calEl.contains(e.target) && !subEl.contains(e.target)) toggleCalendar(false); });
-    root.addEventListener('keydown', e => { if (e.key === 'Escape' && state.calOpen) { toggleCalendar(false); subEl.focus(); } });
-    root.addEventListener('mousedown', e => { if (state.wxOpen && !wxEl.contains(e.target) && !weatherEl.contains(e.target)) toggleWeather(false); });
-    root.addEventListener('keydown', e => { if (e.key === 'Escape' && state.wxOpen) { toggleWeather(false); weatherEl.focus(); } });
-
-    searchWrap = el(page, 'div', 'vs-search-wrap');
-    const box = el(searchWrap, 'div', 'vs-search');
-    icon(box, 'search', 'vs-search-icon');
-    searchInput = el(box, 'input', 'vs-search-input');
-    searchInput.type = 'text';
-    searchInput.placeholder = 'Search your vault';
-    searchInput.setAttribute('spellcheck', 'false');
-    searchInput.setAttribute('autocomplete', 'off');
-    searchInput.setAttribute('aria-label', 'Search the vault');
-    const clearBtn = button(box, 'vs-search-clear', null, () => { setQuery(''); searchInput.focus(); }, 'x');
-    clearBtn.setAttribute('aria-label', 'Clear');
-    resultsEl = el(searchWrap, 'div', 'vs-results');
-    resultsEl.classList.add('is-hidden');
-    searchInput.addEventListener('input', () => setQuery(searchInput.value));
-    searchInput.addEventListener('keydown', onSearchKey);
-    searchInput.addEventListener('focus', () => { if (state.query) showResults(true); });
-    root.addEventListener('mousedown', e => { if (!searchWrap.contains(e.target)) showResults(false); });
-
-    captureEl = el(page, 'div', 'vs-capture is-hidden');
-    icon(captureEl, 'pen-line', 'vs-capture-icon');
-    const capInput = el(captureEl, 'input', 'vs-capture-input');
-    capInput.type = 'text';
-    capInput.placeholder = 'Jot something into today\'s journal…';
-    capInput.setAttribute('aria-label', 'Capture a line into today\'s journal');
-    capInput.setAttribute('autocomplete', 'off');
-    const capBtn = button(captureEl, 'vs-capture-send', null, () => capture(capInput), 'send');
-    capBtn.setAttribute('aria-label', 'Save to journal');
-    capInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); capture(capInput); } });
-    tilesEl = el(page, 'section', 'vs-section');
-    colsEl = el(page, 'div', 'vs-cols');
-    footEl = el(page, 'footer', 'vs-foot');
-    if (!reduced) setTimeout(() => page && page.classList.remove('is-enter'), 1200);
+    root.classList.add('vs-root');
+    state.enter = !reduced;
+    /* Loaded here, not at the top: the pure helpers this file exports are
+       required by plain-node tests that have no JSX loader. */
+    const { mountApp } = require('./ui/mount');
+    unmountUi = mountApp(root, ui);
+    measure();
+    if (typeof ResizeObserver === 'function') { ro = new ResizeObserver(() => measure()); ro.observe(root); }
+    if (typeof MutationObserver === 'function' && document.body) {
+      try { mo = new MutationObserver(() => syncTheme()); mo.observe(document.body, { attributes: true, attributeFilter: ['class'] }); } catch (e) { mo = null; }
+    }
+    root.addEventListener('mousedown', onRootMouseDown);
+    root.addEventListener('keydown', onRootKeyDown);
+    if (!reduced) setTimeout(() => { if (!stopped) { state.enter = false; emit(); } }, 1200);
   }
 
   /* ---- header ----------------------------------------------------------- */
 
-  function renderHeader() {
-    const now = new Date();
-    const name = (settings().name || '').trim();
-    greetEl.textContent = D.greeting(now.getHours()) + (name ? ', ' + name : '');
-    let vaultName = '';
-    try { vaultName = app.vault.getName ? app.vault.getName() : ''; } catch (e) { vaultName = ''; }
-    subEl.textContent = D.fmtDate(now);
-    vaultEl.textContent = vaultName;
-    vaultEl.classList.toggle('is-hidden', !vaultName);
-    clockEl.textContent = D.fmtTime(now, settings().clock24 !== false);
+  /* The greeting, the date and the clock are drawn from the time at render. */
+  function renderHeader() { emit(); }
+
+  function vaultName() {
+    try { return app.vault.getName ? app.vault.getName() : ''; } catch (e) { return ''; }
   }
 
   /* ---- capture ---------------------------------------------------------- */
@@ -313,43 +305,22 @@ function mountDashboard(view) {
     return plugin.loadWeatherCache().last;
   }
 
+  function weatherPlace() { return plugin.loadWeatherCache().geo; }
+
   function renderWeather() {
-    if (!weatherEl) return;
     const s = settings();
     const w = currentWeather();
-    clear(weatherEl);
-    if (s.showWeather === false || !w) { weatherEl.classList.add('is-hidden'); return; }
-    weatherEl.classList.remove('is-hidden');
-    weatherEl.classList.toggle('is-busy', state.weatherBusy);
-    if (w.error) { icon(weatherEl, 'cloud'); el(weatherEl, 'span', 'vs-weather-main', w.error); return; }
-    /* Everything "now" is derived in the forecast's own place and clock:
-       today's H/L and rain come off today's row (never a neighbouring day's),
-       and a forecast fetched on an earlier day there is not current at all. */
-    const view = W.forecastView(w, Date.now());
-    const place = plugin.loadWeatherCache().geo;
-    const bits = [];
-    if (view.hi !== null && view.lo !== null) bits.push(`H ${view.hi}° L ${view.lo}°`);
-    if (!view.stale && view.rain !== null && view.rain >= 20) bits.push(`${view.rain}% rain`);
-    if (place && place.label) bits.push(place.label.split(',')[0]);
-    if (view.stale) {
-      icon(weatherEl, 'cloud');
-      const body = el(weatherEl, 'span', 'vs-weather-body');
-      el(body, 'span', 'vs-weather-main', 'Weather out of date');
-      el(body, 'span', 'vs-weather-sub', bits.join(' · '));
-      weatherEl.title = 'This forecast is from an earlier day · click for the week';
-      /* Ask for a fresh one — once per stale forecast, so a refresh that
-         fails (offline) is not retried in a tight loop from here. */
-      if (!state.weatherBusy && staleWeatherKick !== w.at) {
+    if (s.showWeather !== false && w && !w.error) {
+      const view = W.forecastView(w, Date.now());
+      /* A forecast from an earlier day: ask for a fresh one — once per stale
+         forecast, so a refresh that fails (offline) is not retried in a tight
+         loop from here. */
+      if (view.stale && !state.weatherBusy && staleWeatherKick !== w.at) {
         staleWeatherKick = w.at;
         setTimeout(() => { if (!stopped) loadWeather(true); }, 0);
       }
-      return;
     }
-    icon(weatherEl, w.icon);
-    const body = el(weatherEl, 'span', 'vs-weather-body');
-    el(body, 'span', 'vs-weather-main', `${w.temp}° ${w.label}`);
-    el(body, 'span', 'vs-weather-sub', bits.join(' · '));
-    weatherEl.title = (w.feels !== null ? `Feels like ${w.feels}°` : '') + (w.wind !== null ? ` · wind ${w.wind} km/h` : '') + (view.tomorrow ? ` · tomorrow ${String(view.tomorrow.label).toLowerCase()}, H ${view.tomorrow.hi}° L ${view.tomorrow.lo}°` : '') + ' · click for the week';
+    emit();
   }
 
   /* Settings saves weatherLocation on every keystroke and refreshes every
@@ -403,7 +374,7 @@ function mountDashboard(view) {
       }
     } finally {
       state.weatherBusy = false;
-      if (!stopped) { renderWeather(); if (state.wxOpen) renderForecast(); }
+      if (!stopped) renderWeather();
       const settledKey = `${settings().weatherLocation}|${settings().weatherUnit}`;
       const rerun = state.weatherQueued || settledKey !== startedKey;
       state.weatherQueued = false;
@@ -416,113 +387,16 @@ function mountDashboard(view) {
   function toggleWeather(on) {
     state.wxOpen = on === undefined ? !state.wxOpen : !!on;
     if (state.wxOpen && state.calOpen) toggleCalendar(false);
-    weatherEl.setAttribute('aria-expanded', state.wxOpen ? 'true' : 'false');
-    wxEl.classList.toggle('is-hidden', !state.wxOpen);
+    emit();
     if (!state.wxOpen) return;
-    renderForecast();
     /* A forecast saved by an older version has no week in it: fetch one. */
     const w = currentWeather();
     if (!w || !Array.isArray(w.days) || !w.days.length) loadWeather(true);
   }
 
-  /* clear()+rebuild drops focus to <body> if it was on the thing being
-     rebuilt — and once it is on body, Escape's keydown handler (bound to
-     `root`, an element body merely contains) never sees the key at all,
-     since a keydown only bubbles UP from its target. Tagging the controls
-     that can hold focus with a stable token and refocusing the equivalent
-     one after the rebuild keeps Escape reachable across a re-render. */
-  function captureFocusToken(container) {
-    const a = document.activeElement;
-    if (!a || !container.contains(a) || !a.dataset) return null;
-    return a.dataset.nav ? 'nav:' + a.dataset.nav : a.dataset.iso ? 'iso:' + a.dataset.iso : null;
-  }
-  function restoreFocusToken(container, token) {
-    if (!token) return;
-    const sep = token.indexOf(':');
-    const attr = token.slice(0, sep) === 'nav' ? 'data-nav' : 'data-iso';
-    const node = container.querySelector(`[${attr}="${token.slice(sep + 1)}"]`);
-    if (node && node.focus) node.focus();
-  }
-
-  function renderForecast() {
-    if (!wxEl) return;
-    const focusToken = captureFocusToken(wxEl);
-    clear(wxEl);
-    const s = settings();
-    const w = currentWeather();
-    const geo = plugin.loadWeatherCache().geo;
-    const u = '°';
-
-    const head = el(wxEl, 'div', 'vs-wx-head');
-    const place = el(head, 'div', 'vs-wx-place', geo && geo.label ? geo.label : (s.weatherLocation || 'Weather'));
-    place.title = geo && geo.label ? geo.label : '';
-    el(head, 'span', 'vs-spacer');
-    const again = button(head, 'vs-iconbtn vs-iconbtn-sm' + (state.weatherBusy ? ' is-busy' : ''), null, () => loadWeather(true), 'refresh-cw');
-    again.title = 'Refresh';
-    again.setAttribute('aria-label', 'Refresh the forecast');
-    again.dataset.nav = 'refresh';
-
-    if (!w || w.error) { el(wxEl, 'div', 'vs-empty', w && w.error ? w.error : (state.weatherBusy ? 'Reading the forecast…' : 'No forecast yet.')); restoreFocusToken(wxEl, focusToken); return; }
-
-    /* now — a forecast fetched on an earlier day (in the place's own clock)
-       says nothing about now, so only the week below is drawn from it */
-    const view = W.forecastView(w, Date.now());
-    const now = el(wxEl, 'div', 'vs-wx-now');
-    icon(now, view.stale ? 'cloud' : w.icon, 'vs-wx-now-icon');
-    el(now, 'div', 'vs-wx-now-temp', view.stale ? '–' : `${w.temp}${u}`);
-    const nowText = el(now, 'div', 'vs-wx-now-text');
-    el(nowText, 'div', 'vs-wx-now-label', view.stale ? 'Out of date' : w.label);
-    const nowBits = [];
-    if (!view.stale && w.feels !== null && w.feels !== undefined) nowBits.push(`Feels like ${w.feels}${u}`);
-    if (!view.stale && w.wind !== null && w.wind !== undefined) nowBits.push(`Wind ${w.wind} km/h`);
-    el(nowText, 'div', 'vs-wx-now-sub', nowBits.join(' · '));
-
-    /* the week */
-    const days = Array.isArray(w.days) ? w.days : [];
-    if (!days.length) { el(wxEl, 'div', 'vs-empty', state.weatherBusy ? 'Reading the week…' : 'Refresh to load the week.'); }
-    /* the place's today, not the device's: a forecast for another time zone
-       starts its week on that zone's date */
-    const today = view.today;
-    const his = days.map(d => d.hi).filter(v => v !== null), los = days.map(d => d.lo).filter(v => v !== null);
-    const min = Math.min(...los), max = Math.max(...his), span = Math.max(1, max - min);
-    const list = el(wxEl, 'div', 'vs-wx-days');
-    for (const d of days) {
-      const row = el(list, 'div', 'vs-wx-day' + (d.date === today ? ' is-today' : ''));
-      const top = el(row, 'div', 'vs-wx-top');
-      const name = el(top, 'div', 'vs-wx-name', W.dayName(d.date, today));
-      name.title = W.longDate(d.date);
-      const ic = el(top, 'span', 'vs-wx-icon');
-      icon(ic, d.icon);
-      ic.title = d.label;
-      el(top, 'span', 'vs-wx-label', d.label);
-      el(top, 'span', 'vs-wx-lo', d.lo === null ? '–' : `${d.lo}${u}`);
-      /* the day's range on the week's scale, so a warm day looks warm */
-      const bar = el(top, 'span', 'vs-wx-bar');
-      if (d.lo !== null && d.hi !== null && isFinite(span)) {
-        const fill = el(bar, 'span', 'vs-wx-bar-fill');
-        fill.style.left = (((d.lo - min) / span) * 100).toFixed(1) + '%';
-        fill.style.width = Math.max(4, ((d.hi - d.lo) / span) * 100).toFixed(1) + '%';
-      }
-      el(top, 'span', 'vs-wx-hi', d.hi === null ? '–' : `${d.hi}${u}`);
-
-      const sub = el(row, 'div', 'vs-wx-sub');
-      const bit = (ico, text, title) => { if (!text) return; const b = el(sub, 'span', 'vs-wx-bit'); icon(b, ico); el(b, 'span', null, text); if (title) b.title = title; };
-      bit('droplets', d.rain === null ? '' : `${d.rain}%` + (d.rainMm ? ` · ${d.rainMm} mm` : ''), 'Chance of rain · expected rainfall');
-      bit('wind', d.wind === null ? '' : `${d.wind} km/h${d.windDir ? ' ' + d.windDir : ''}`, 'Strongest wind · direction it comes from');
-      bit('sunrise', d.sunrise, 'Sunrise');
-      bit('sunset', d.sunset, 'Sunset');
-    }
-
-    const foot = el(wxEl, 'div', 'vs-wx-foot');
-    const updLabel = w.at ? W.updatedLabel(w.at, D.todayISO(), s.clock24 !== false) : '';
-    el(foot, 'span', 'vs-wx-src', 'Open-Meteo' + (updLabel ? ` · ${updLabel}` : ''));
-    el(foot, 'span', 'vs-spacer');
-    if (geo && isFinite(geo.lat) && isFinite(geo.lon)) {
-      const more = button(foot, 'vs-wx-more', 'More on yr.no', () => window.open(W.moreInfoUrl(geo.lat, geo.lon)), 'external-link');
-      more.title = 'The full forecast for this spot, from the Norwegian Meteorological Institute';
-      more.dataset.nav = 'more';
-    }
-    restoreFocusToken(wxEl, focusToken);
+  function openMoreWeather() {
+    const geo = weatherPlace();
+    if (geo && isFinite(geo.lat) && isFinite(geo.lon)) window.open(W.moreInfoUrl(geo.lat, geo.lon));
   }
 
   /* ---- calendar --------------------------------------------------------- */
@@ -531,16 +405,20 @@ function mountDashboard(view) {
     state.calOpen = on === undefined ? !state.calOpen : !!on;
     if (state.calOpen && !state.calMonth) state.calMonth = D.todayISO();
     if (!state.calOpen) state.calMonth = null;
-    subEl.setAttribute('aria-expanded', state.calOpen ? 'true' : 'false');
-    calEl.classList.toggle('is-hidden', !state.calOpen);
-    if (state.calOpen) renderCalendar();
+    if (state.calOpen) renderCalendar(); else emit();
+  }
+
+  function shiftCalendar(delta) {
+    state.calMonth = delta ? CAL.shiftMonth(state.calMonth || D.todayISO(), delta) : D.todayISO();
+    renderCalendar();
   }
 
   /* Days that have a journal note, and days with a Rhythm event. Journal
      days come from the vault (they are Vista's own: the daily notes). Events
      come from Rhythm's api, which answers asynchronously: the month's events
      are cached here, drawn when they arrive, and fetched again when Rhythm
-     says something changed. Until they land the month shows no event dots. */
+     says something changed. Until they land the month shows no event dots.
+     Pure: the fetch is started by renderCalendar(), not by drawing. */
   function calendarMarks(monthKey) {
     const journal = new Set();
     /* The same day-set capture, the Today tile and the streak use: one rule
@@ -548,7 +426,6 @@ function mountDashboard(view) {
     for (const iso of A.journalDays(app.vault.getFiles(), settings().journalFolder).keys()) {
       if (iso.startsWith(monthKey)) journal.add(iso);
     }
-    if (!state.calEvents.has(monthKey)) loadCalEvents(monthKey);
     return { journal, events: state.calEvents.get(monthKey) || new Map() };
   }
 
@@ -578,46 +455,9 @@ function mountDashboard(view) {
   }
 
   function renderCalendar() {
-    const focusToken = captureFocusToken(calEl);
-    clear(calEl);
-    const month = state.calMonth || D.todayISO();
-    const today = D.todayISO();
-    const weekStart = RA.weekStart(RA.getRhythmApi(app));
-    const head = el(calEl, 'div', 'vs-cal-head');
-    const prev = button(head, 'vs-iconbtn vs-iconbtn-sm', null, () => { state.calMonth = CAL.shiftMonth(month, -1); renderCalendar(); }, 'chevron-left');
-    prev.title = 'Previous month';
-    prev.dataset.nav = 'prev';
-    const title = button(head, 'vs-cal-title', CAL.monthLabel(month), () => { state.calMonth = D.todayISO(); renderCalendar(); });
-    title.title = 'Back to this month';
-    title.dataset.nav = 'title';
-    const next = button(head, 'vs-iconbtn vs-iconbtn-sm', null, () => { state.calMonth = CAL.shiftMonth(month, 1); renderCalendar(); }, 'chevron-right');
-    next.title = 'Next month';
-    next.dataset.nav = 'next';
-    const grid = el(calEl, 'div', 'vs-cal-grid');
-    for (const d of CAL.weekdayRow(weekStart)) el(grid, 'div', 'vs-cal-dow', d);
-    const marks = calendarMarks(CAL.monthKey(month));
-    for (const row of CAL.monthGrid(month, weekStart, today)) {
-      for (const d of row) {
-        const has = marks.journal.has(d.iso);
-        const action = dayTapAction(d.iso, today, has);
-        const cls = ['vs-cal-day', d.inMonth ? '' : 'is-out', d.isToday ? 'is-today' : '', has ? 'has-note' : '', marks.events.has(d.iso) ? 'has-event' : ''].filter(Boolean).join(' ');
-        const b = button(grid, cls, String(d.day), () => openDay(d.iso, has));
-        b.dataset.iso = d.iso;
-        const ev = marks.events.get(d.iso);
-        const hint = has ? ' · journal' : action === 'none' ? ' · no journal note for this day' : '';
-        b.title = d.iso + (ev ? ' · ' + ev.join(', ') : '') + hint;
-        b.setAttribute('aria-label', b.title);
-        const dots = el(b, 'span', 'vs-cal-dots');
-        if (has) el(dots, 'i', 'vs-dot vs-dot-note');
-        if (ev) el(dots, 'i', 'vs-dot vs-dot-event');
-      }
-    }
-    const foot = el(calEl, 'div', 'vs-cal-foot');
-    const k1 = el(foot, 'span', 'vs-cal-key'); el(k1, 'i', 'vs-dot vs-dot-note'); k1.appendChild(document.createTextNode('journal'));
-    const k2 = el(foot, 'span', 'vs-cal-key'); el(k2, 'i', 'vs-dot vs-dot-event'); k2.appendChild(document.createTextNode('event'));
-    el(foot, 'span', 'vs-spacer');
-    el(foot, 'span', 'vs-cal-hint', 'Tap a day to open its journal note');
-    restoreFocusToken(calEl, focusToken);
+    const monthKey = CAL.monthKey(state.calMonth || D.todayISO());
+    if (!state.calEvents.has(monthKey)) loadCalEvents(monthKey);
+    emit();
   }
 
   /* A note that exists always opens, any day. A day with none only ever
@@ -653,17 +493,16 @@ function mountDashboard(view) {
 
   function setQuery(q) {
     state.query = q;
-    if (searchInput.value !== q) searchInput.value = q;
-    searchWrap.classList.toggle('has-query', !!q.trim());
     if (searchTimer) clearTimeout(searchTimer);
     if (contentTimer) clearTimeout(contentTimer);
-    if (!q.trim()) { state.results = []; state.content = []; state.sel = -1; renderResults(); showResults(false); return; }
+    if (!q.trim()) { state.results = []; state.content = []; state.sel = -1; state.resultsOpen = false; emit(); return; }
+    emit();
     searchTimer = setTimeout(() => {
       if (!state.entries.length) buildIndex();
       state.results = S.rank(state.entries, q, matcherFactory(), RESULT_LIMIT);
       state.sel = state.results.length ? 0 : -1;
-      renderResults();
-      showResults(true);
+      state.resultsOpen = true;
+      emit();
     }, 50);
     contentTimer = setTimeout(() => searchContent(q), 260);
   }
@@ -674,7 +513,7 @@ function mountDashboard(view) {
 
   async function searchContent(q) {
     const api = omnisearchApi();
-    if (!api || q.trim().length < 2) { state.content = []; renderResults(); return; }
+    if (!api || q.trim().length < 2) { state.content = []; emit(); return; }
     try {
       const res = await api.search(q);
       if (stopped || state.query !== q) return;
@@ -683,7 +522,7 @@ function mountDashboard(view) {
         path: r.path, basename: r.basename || r.path.slice(r.path.lastIndexOf('/') + 1).replace(/\.md$/, ''),
         excerpt: String(r.excerpt || '').replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim(),
       }));
-      renderResults();
+      emit();
     } catch (e) { state.content = []; }
   }
 
@@ -694,58 +533,21 @@ function mountDashboard(view) {
     return rows;
   }
 
-  function showResults(on) { resultsEl.classList.toggle('is-hidden', !on || !state.query.trim()); }
-
-  function renderResults() {
-    clear(resultsEl);
-    if (!state.query.trim()) return;
-    const rows = allRows();
-    let i = 0;
-    if (state.results.length) el(resultsEl, 'div', 'vs-results-label', 'Notes and files');
-    else el(resultsEl, 'div', 'vs-results-label', 'No file names match');
-    for (const r of state.results) {
-      const idx = i++;
-      const row = button(resultsEl, 'vs-result' + (state.sel === idx ? ' is-sel' : ''), null, e => openRow(rows[idx], e));
-      icon(row, S.fileIcon(r.entry.extension));
-      const body = el(row, 'div', 'vs-result-body');
-      const name = el(body, 'div', 'vs-result-name');
-      if (r.field === 'name' && typeof obsidian.renderMatches === 'function') {
-        try { obsidian.renderMatches(name, r.entry.basename, r.matches); } catch (e) { name.textContent = r.entry.basename; }
-      } else {
-        name.textContent = r.entry.basename;
-        if (r.field === 'alias') el(name, 'span', 'vs-result-alias', ' · alias');
-      }
-      const meta = el(row, 'div', 'vs-result-path', r.entry.folder || '/');
-      if (r.entry.extension !== 'md') el(meta, 'span', 'vs-result-ext', r.entry.extension);
-      row.addEventListener('mousemove', () => select(idx, false));
-    }
-    if (state.content.length) {
-      el(resultsEl, 'div', 'vs-results-label', 'In the text');
-      for (const c of state.content) {
-        const idx = i++;
-        const row = button(resultsEl, 'vs-result vs-result-content' + (state.sel === idx ? ' is-sel' : ''), null, e => openRow(rows[idx], e));
-        icon(row, 'file-text');
-        const body = el(row, 'div', 'vs-result-body');
-        el(body, 'div', 'vs-result-name', c.basename);
-        if (c.excerpt) el(body, 'div', 'vs-result-excerpt', c.excerpt.length > 140 ? c.excerpt.slice(0, 140) + '…' : c.excerpt);
-        row.addEventListener('mousemove', () => select(idx, false));
-      }
-    }
-    const idx = i++;
-    const all = button(resultsEl, 'vs-result vs-result-all' + (state.sel === idx ? ' is-sel' : ''), null, e => openRow(rows[idx], e));
-    icon(all, 'search');
-    el(all, 'div', 'vs-result-body').appendChild(document.createTextNode(`Search everything for “${state.query.trim()}”`));
-    el(all, 'kbd', 'vs-kbd', '⇧↩');
-    all.addEventListener('mousemove', () => select(idx, false));
+  function showResults(on) {
+    const next = !!on && !!state.query.trim();
+    if (next !== state.resultsOpen) { state.resultsOpen = next; emit(); }
   }
 
   function select(i, scrollTo) {
     const n = allRows().length;
     if (!n) return;
-    state.sel = ((i % n) + n) % n;
-    const nodes = resultsEl.querySelectorAll('.vs-result');
-    nodes.forEach((node, k) => node.classList.toggle('is-sel', k === state.sel));
-    if (scrollTo && nodes[state.sel] && nodes[state.sel].scrollIntoView) nodes[state.sel].scrollIntoView({ block: 'nearest' });
+    const sel = ((i % n) + n) % n;
+    if (sel !== state.sel) { state.sel = sel; emit(); }
+    if (scrollTo) setTimeout(() => {
+      const nodes = refs.results ? refs.results.querySelectorAll('.vs-result') : [];
+      const node = nodes[state.sel];
+      if (node && node.scrollIntoView) node.scrollIntoView({ block: 'nearest' });
+    }, 0);
   }
 
   async function openRow(row, e) {
@@ -763,7 +565,7 @@ function mountDashboard(view) {
     const rows = allRows();
     if (e.key === 'ArrowDown') { e.preventDefault(); select(state.sel + 1, true); return; }
     if (e.key === 'ArrowUp') { e.preventDefault(); select(state.sel - 1, true); return; }
-    if (e.key === 'Escape') { e.preventDefault(); if (state.query) setQuery(''); else searchInput.blur(); return; }
+    if (e.key === 'Escape') { e.preventDefault(); if (state.query) setQuery(''); else if (refs.searchInput) refs.searchInput.blur(); return; }
     if (e.key === 'Enter') {
       e.preventDefault();
       if (!state.query.trim()) return;
@@ -801,8 +603,16 @@ function mountDashboard(view) {
     plugin.refreshViews();
   }
 
+  /* In edit mode: chips for everything hidden, click to restore. */
+  function hiddenItems() {
+    const s = settings();
+    const items = [];
+    for (const w of WIDGETS) if (s[w.flag] === false) items.push({ name: w.name, restore: () => setFlag(w.flag, true) });
+    for (const g of s.hiddenGroups || []) items.push({ name: g + ' tiles', restore: () => setGroupHidden(g, false) });
+    return items;
+  }
+
   const SIZES = ['small', 'normal', 'wide'];
-  const SIZE_LABEL = { small: 'S', normal: 'M', wide: 'W' };
   const SIZE_TITLE = { small: 'Small — a quarter of the row', normal: 'Medium — half the row', wide: 'Wide — the full row' };
   const DEFAULT_SIZES = { budget: 'normal', rhythm: 'normal', tasks: 'normal', nudge: 'normal', gym: 'small', recent: 'small', stats: 'wide' };
 
@@ -842,19 +652,6 @@ function mountDashboard(view) {
     await saveOrder(order);
   }
 
-  /* One ⋯ button per card in edit mode: size, move, hide — behind a menu. */
-  function editControls(head, key) {
-    const grip = button(head, 'vs-iconbtn vs-iconbtn-sm vs-grip vs-hide', null, null, 'grip-vertical');
-    grip.title = 'Drag to move ' + WIDGET_NAME[key];
-    grip.setAttribute('aria-label', 'Drag to move ' + WIDGET_NAME[key]);
-    grip.addEventListener('pointerdown', e => startDrag(e, grip, key));
-    grip.addEventListener('click', e => e.preventDefault());
-    const menuBtn = button(head, 'vs-iconbtn vs-iconbtn-sm vs-hide', null, e => widgetMenu(e, key), 'ellipsis');
-    menuBtn.title = 'Edit ' + WIDGET_NAME[key];
-    menuBtn.setAttribute('aria-label', 'Edit ' + WIDGET_NAME[key]);
-    menuBtn.setAttribute('aria-haspopup', 'menu');
-  }
-
   function widgetMenu(e, key) {
     if (typeof Menu !== 'function') { setFlag(WIDGET_FLAG[key], false); return; }
     const menu = new Menu();
@@ -871,32 +668,35 @@ function mountDashboard(view) {
 
   /* Pointer drag on the grip: the card follows the pointer and swaps places
      with whichever card it is over; the new order is saved on release.
-     The listeners live on the document, not the grip: re-inserting the card
-     releases any pointer capture the grip holds, and the lifted card carries
-     pointer-events:none — bound to the grip, the drag would silently die at
-     the first swap and never reach the save on pointerup. */
-  function startDrag(e, handle, key) {
+     The order being previewed lives in state.dragOrder and the screen draws
+     the cards in it — React owns the nodes, so they are never moved by hand.
+     The listeners live on the document, not the grip: the lifted card carries
+     pointer-events:none, and a redraw can release any capture the grip held. */
+  function startDrag(e, key) {
     if (!state.editing || (e.button !== undefined && e.button !== 0)) return;
-    const card = handle.closest('.vs-card');
+    const card = refs.cols ? refs.cols.querySelector(`.vs-card[data-key="${key}"]`) : null;
     if (!card) return;
     e.preventDefault();
     const id = e.pointerId;
     let sx = e.clientX, sy = e.clientY, moved = false;
-    card.classList.add('is-dragging');
+    state.dragKey = key;
+    state.dragOrder = state.cols.slice();
     /* the lifted card must not shadow the card underneath from elementFromPoint */
     card.style.pointerEvents = 'none';
+    emit();
     /* If the view closes mid-drag, ctl.stop() calls this instead of letting
        the gesture finish on a document that has been cleared out from under
-       it — otherwise these listeners (and the reversed one below) outlive
-       the view and the closure keeps colsEl/state alive for nothing. */
+       it — otherwise these listeners outlive the view. */
     const cleanup = () => {
       document.removeEventListener('pointermove', onMove, true);
       document.removeEventListener('pointerup', onUp, true);
       document.removeEventListener('pointercancel', onUp, true);
       card.style.transform = '';
       card.style.pointerEvents = '';
-      card.classList.remove('is-dragging');
+      state.dragKey = null;
+      state.dragOrder = null;
       activeDragCancel = null;
+      if (!stopped) emit();
     };
     const onMove = ev => {
       if (ev.pointerId !== id) return;
@@ -906,19 +706,24 @@ function mountDashboard(view) {
       card.style.transform = `translate(${dx}px, ${dy}px)`;
       const under = document.elementFromPoint(ev.clientX, ev.clientY);
       const target = under && under.closest ? under.closest('.vs-cols > .vs-card') : null;
-      if (!target || target === card || target.classList.contains('is-dragging')) return;
-      const cards = [...colsEl.children];
-      const after = cards.indexOf(target) > cards.indexOf(card);
-      target.parentNode.insertBefore(card, after ? target.nextSibling : target);
+      const tkey = target && target.dataset ? target.dataset.key : null;
+      if (!tkey || tkey === key || !state.dragOrder) return;
+      const order = state.dragOrder.slice();
+      const after = order.indexOf(tkey) > order.indexOf(key);
+      order.splice(order.indexOf(key), 1);
+      const at = order.indexOf(tkey);
+      order.splice(after ? at + 1 : at, 0, key);
+      state.dragOrder = order;
+      emit();
       /* the card now sits in a new slot: re-anchor so it stays under the pointer */
       sx = ev.clientX; sy = ev.clientY;
       card.style.transform = '';
     };
     const onUp = async ev => {
       if (ev && ev.pointerId !== undefined && ev.pointerId !== id) return;
+      const order = (state.dragOrder || []).slice();
       cleanup();
       if (!moved) return;
-      const order = [...colsEl.children].map(c => c.dataset.key).filter(Boolean);
       await saveOrder(mergeWidgetOrder(widgetOrder(), order));
     };
     document.addEventListener('pointermove', onMove, true);
@@ -927,116 +732,50 @@ function mountDashboard(view) {
     activeDragCancel = cleanup;
   }
 
-  function sizedCard(key, cls) {
-    const card = el(colsEl, 'section', 'vs-card ' + cls + ' is-' + widgetSize(key));
-    card.dataset.key = key;
-    return card;
-  }
-
-  /* The eye-off button every hideable thing carries; CSS shows it only in edit mode. */
-  function hideButton(parent, name, onHide) {
-    const b = button(parent, 'vs-iconbtn vs-iconbtn-sm vs-hide', null, onHide, 'eye-off');
-    b.title = 'Hide ' + name;
-    b.setAttribute('aria-label', 'Hide ' + name);
-    return b;
-  }
-
   function setEditing(on) {
     state.editing = !!on;
-    root.classList.toggle('is-editing', state.editing);
-    renderTiles();
-    renderCols();
-    renderCaptureChrome();
-  }
-
-  function renderCaptureChrome() {
-    const old = captureEl.querySelector('.vs-hide');
-    if (old) old.remove();
-    if (state.editing) hideButton(captureEl, 'quick capture', () => setFlag('showCapture', false));
-  }
-
-  /* In edit mode: chips for everything hidden, click to restore. */
-  function renderHiddenStrip(parent) {
-    if (!state.editing) return;
-    const s = settings();
-    const items = [];
-    for (const w of WIDGETS) if (s[w.flag] === false) items.push({ name: w.name, restore: () => setFlag(w.flag, true) });
-    for (const g of s.hiddenGroups || []) items.push({ name: g + ' tiles', restore: () => setGroupHidden(g, false) });
-    const strip = el(parent, 'div', 'vs-hidden-strip');
-    el(strip, 'span', 'vs-hidden-label', items.length ? 'Hidden' : 'Nothing hidden. Use the eye buttons to hide a widget or a row of tiles.');
-    for (const it of items) {
-      const chip = button(strip, 'vs-chip', it.name, it.restore, 'eye');
-      chip.title = 'Show ' + it.name;
-    }
+    emit();
   }
 
   /* ---- tiles ------------------------------------------------------------ */
 
-  function renderTiles() {
-    clear(tilesEl);
-    const head = el(tilesEl, 'div', 'vs-section-head');
-    el(head, 'span', 'vs-label', 'Quick access');
-    el(head, 'span', 'vs-spacer');
-    const add = button(head, 'vs-iconbtn', null, () => new TileModal(app, null, t => saveTiles([...T.resolveTiles(settings()), t])).open(), 'plus');
-    add.title = 'Add a tile';
-    const edit = button(head, 'vs-iconbtn' + (state.editing ? ' is-on' : ''), state.editing ? 'Done' : null, () => setEditing(!state.editing), state.editing ? 'check' : 'pencil');
-    edit.title = state.editing ? 'Done editing' : 'Edit the page: rearrange tiles, hide widgets';
-    renderHiddenStrip(tilesEl);
-
+  /* The groups on the page and the index of each tile in the saved list. */
+  function tileLayout() {
     const tiles = T.resolveTiles(settings());
-    const hiddenGroups = new Set(settings().hiddenGroups || []);
-    const groups = T.groupTiles(tiles).filter(g => state.editing || !hiddenGroups.has(g.group));
-    if (!groups.length) { el(tilesEl, 'div', 'vs-empty', 'No tiles yet — add one with the plus.'); return; }
-    const collapsed = settings().collapsed || [];
-    for (const g of groups) {
-      const isHidden = hiddenGroups.has(g.group);
-      const wrap = el(tilesEl, 'div', 'vs-group' + (collapsed.includes(g.group) ? ' is-collapsed' : '') + (isHidden ? ' is-off' : ''));
-      wrap.dataset.group = g.group;
-      const glRow = el(wrap, 'div', 'vs-group-row');
-      const gl = button(glRow, 'vs-group-label', g.group + (isHidden ? ' · hidden' : ''), () => toggleGroup(g.group), 'chevron-down');
-      gl.setAttribute('aria-expanded', collapsed.includes(g.group) ? 'false' : 'true');
-      if (state.editing) {
-        const hb = button(glRow, 'vs-iconbtn vs-iconbtn-sm vs-hide', null, () => setGroupHidden(g.group, !isHidden), isHidden ? 'eye' : 'eye-off');
-        hb.title = (isHidden ? 'Show ' : 'Hide ') + g.group + ' tiles';
-      }
-      const grid = el(wrap, 'div', 'vs-grid');
-      for (const t of g.tiles) renderTile(grid, t, tiles.indexOf(t));
-    }
+    return T.groupTiles(tiles).map(g => ({ group: g.group, indices: g.tiles.map(t => tiles.indexOf(t)) }));
   }
 
-  function renderTile(grid, t, index) {
-    const b = button(grid, 'vs-tile is-' + t.kind, null, e => {
-      if (b._dragged) { b._dragged = false; return; }
-      if (state.editing) { new TileModal(app, t, nt => { const all = T.resolveTiles(settings()).slice(); all[index] = nt; saveTiles(all); }).open(); return; }
-      A.runTile(app, settings(), t, e.metaKey || e.ctrlKey ? 'tab' : undefined);
-    });
-    b.setAttribute('aria-label', t.label);
-    b.dataset.index = String(index);
-    if (state.editing) b.addEventListener('pointerdown', e => startTileDrag(e, b));
-    const ic = el(b, 'span', 'vs-tile-icon');
-    icon(ic, t.icon);
-    el(b, 'span', 'vs-tile-label', t.label);
-    if (state.editing) {
-      const x = el(b, 'span', 'vs-tile-x');
-      icon(x, 'x');
-      x.setAttribute('role', 'button');
-      x.setAttribute('aria-label', 'Remove ' + t.label);
-      x.addEventListener('click', e => { e.stopPropagation(); e.preventDefault(); const all = T.resolveTiles(settings()).slice(); all.splice(index, 1); saveTiles(all); });
-    }
-    b.addEventListener('contextmenu', e => { e.preventDefault(); tileMenu(e, t, index); });
+  function renderTiles() { emit(); }
+
+  function tileClick(t, index, e) {
+    if (tileDragged.has(index)) { tileDragged.delete(index); return; }
+    if (state.editing) { new TileModal(app, t, nt => { const all = T.resolveTiles(settings()).slice(); all[index] = nt; saveTiles(all); }).open(); return; }
+    A.runTile(app, settings(), t, e && (e.metaKey || e.ctrlKey) ? 'tab' : undefined);
+  }
+
+  function removeTile(index) {
+    const all = T.resolveTiles(settings()).slice();
+    all.splice(index, 1);
+    saveTiles(all);
+  }
+
+  function addTile() {
+    new TileModal(app, null, t => saveTiles([...T.resolveTiles(settings()), t])).open();
   }
 
   /* Drag a tile within its group or into another. Mouse: drag after 4px.
-     Touch: hold 200ms first, so a quick swipe still scrolls the page.
-     Listeners live on the document: the tile carries pointer-events:none while
-     lifted, and re-inserting it releases any pointer capture — bound to the
-     tile, the drag would die at the first swap and never reach the save. */
-  function startTileDrag(e, tile) {
+     Touch: hold 200ms first, so a quick swipe still scrolls the page. The
+     arrangement being previewed is state.tileLayout; the screen draws the
+     groups from it. Listeners live on the document: the tile carries
+     pointer-events:none while lifted. */
+  function startTileDrag(e, index) {
     if (!state.editing || (e.button !== undefined && e.button !== 0)) return;
+    const tile = refs.tiles ? refs.tiles.querySelector(`.vs-tile[data-index="${index}"]`) : null;
+    if (!tile) return;
     const touch = e.pointerType === 'touch';
     const id = e.pointerId;
     let armed = !touch, moved = false, sx = e.clientX, sy = e.clientY;
-    const armTimer = touch ? setTimeout(() => { armed = true; tile.classList.add('is-dragging'); }, 200) : null;
+    const armTimer = touch ? setTimeout(() => { armed = true; state.tileDrag = index; emit(); }, 200) : null;
     /* The tile's touch-action is pan-y, so an un-armed swipe scrolls the page as
        usual; once the hold arms the drag we take the gesture over by cancelling
        the browser's pan. touch-action is fixed for the life of a gesture, so
@@ -1054,48 +793,59 @@ function mountDashboard(view) {
       document.removeEventListener('touchmove', onTouchMove, true);
       tile.style.transform = '';
       tile.style.pointerEvents = '';
-      tile.classList.remove('is-dragging');
+      const was = state.tileDrag !== null || state.tileLayout !== null;
+      state.tileDrag = null;
+      state.tileLayout = null;
       activeDragCancel = null;
+      if (was && !stopped) emit();
     };
+    const moveTo = (group, beforeIndex, after) => {
+      const layout = state.tileLayout.map(g => ({ group: g.group, indices: g.indices.filter(i => i !== index) }));
+      const g = layout.find(x => x.group === group);
+      if (!g) return;
+      if (beforeIndex === null) g.indices.push(index);
+      else { const at = g.indices.indexOf(beforeIndex); g.indices.splice(after ? at + 1 : at, 0, index); }
+      state.tileLayout = layout;
+      emit();
+    };
+    const flat = () => [].concat(...state.tileLayout.map(g => g.indices));
+    const groupOf = i => { const g = state.tileLayout.find(x => x.indices.includes(i)); return g ? g.group : null; };
     const onMove = ev => {
       if (ev.pointerId !== id) return;
       const dx = ev.clientX - sx, dy = ev.clientY - sy;
       /* moved before the hold armed: that was a swipe, not a drag — let it go,
          and swallow the tap that would otherwise open the tile editor */
-      if (!armed) { if (Math.hypot(dx, dy) > 8) { tile._dragged = true; setTimeout(() => { tile._dragged = false; }, 400); done(); } return; }
+      if (!armed) { if (Math.hypot(dx, dy) > 8) { tileDragged.add(index); setTimeout(() => { tileDragged.delete(index); }, 400); done(); } return; }
       if (!moved && Math.hypot(dx, dy) < 4) return;
-      if (!moved) { moved = true; tile._dragged = true; tile.classList.add('is-dragging'); tile.style.pointerEvents = 'none'; }
+      if (!moved) { moved = true; tileDragged.add(index); state.tileDrag = index; state.tileLayout = tileLayout(); tile.style.pointerEvents = 'none'; emit(); }
       tile.style.transform = `translate(${dx}px, ${dy}px)`;
       const under = document.elementFromPoint(ev.clientX, ev.clientY);
       const target = under && under.closest ? under.closest('.vs-grid > .vs-tile') : null;
-      if (target && target !== tile) {
-        const all = [...tilesEl.querySelectorAll('.vs-grid > .vs-tile')];
-        const after = all.indexOf(target) > all.indexOf(tile);
-        target.parentNode.insertBefore(tile, after ? target.nextSibling : target);
+      if (target && target !== tile && target.dataset) {
+        const ti = Number(target.dataset.index);
+        const order = flat();
+        if (!order.includes(ti)) return;
+        moveTo(groupOf(ti), ti, order.indexOf(ti) > order.indexOf(index));
         sx = ev.clientX; sy = ev.clientY; tile.style.transform = '';
         return;
       }
       /* an empty stretch of another group's grid: append there */
       const grid = under && under.closest ? under.closest('.vs-grid') : null;
-      if (grid && grid !== tile.parentNode) { grid.appendChild(tile); sx = ev.clientX; sy = ev.clientY; tile.style.transform = ''; }
+      const group = grid && grid.dataset ? grid.dataset.group : null;
+      if (group && group !== groupOf(index)) { moveTo(group, null); sx = ev.clientX; sy = ev.clientY; tile.style.transform = ''; }
     };
     const onUp = async ev => {
       if (ev && ev.pointerId !== undefined && ev.pointerId !== id) return;
       const wasMoved = moved;
+      const layout = state.tileLayout;
       done();
-      if (!wasMoved) return;
+      if (!wasMoved || !layout) return;
       const tiles = T.resolveTiles(settings());
       const next = [];
-      for (const wrap of tilesEl.querySelectorAll('.vs-group')) {
-        const group = wrap.dataset.group;
-        for (const node of wrap.querySelectorAll('.vs-grid > .vs-tile')) {
-          const t = tiles[Number(node.dataset.index)];
-          if (t) next.push(Object.assign({}, t, { group }));
-        }
-      }
+      for (const g of layout) for (const i of g.indices) { const t = tiles[i]; if (t) next.push(Object.assign({}, t, { group: g.group })); }
       if (next.length === tiles.length) await saveTiles(next);
       else plugin.refreshViews();
-      setTimeout(() => { tile._dragged = false; }, 0);
+      setTimeout(() => { tileDragged.delete(index); }, 0);
     };
     document.addEventListener('pointermove', onMove, true);
     document.addEventListener('pointerup', onUp, true);
@@ -1132,34 +882,11 @@ function mountDashboard(view) {
 
   /* ---- tasks due today and overdue --------------------------------------- */
 
-  function renderTasks(card) {
-    card = card || colsEl.querySelector('.vs-tasks');
-    if (!card) return;
-    clear(card);
-    const t = state.tasks;
-    const head = el(card, 'div', 'vs-card-head');
-    el(head, 'span', 'vs-label', 'Tasks');
-    if (t) el(head, 'span', 'vs-label vs-label-faint', `${t.overdue.length} overdue · ${t.due.length} today`);
-    el(head, 'span', 'vs-spacer');
-    editControls(head, 'tasks');
-    const open = button(head, 'vs-iconbtn vs-iconbtn-sm', null, () => { if (!A.resolveNote(app, 'Task Dashboard')) new Notice('Vista: no "Task Dashboard" note to open.'); else A.openNote(app, settings(), 'Task Dashboard'); }, 'external-link');
-    open.title = 'Open Task Dashboard';
-    const list = el(card, 'div', 'vs-list');
-    if (!t) { el(list, 'div', 'vs-empty', 'Reading tasks…'); return; }
-    const today = D.todayISO();
-    const rows = [...t.overdue, ...t.due].filter(x => !state.hidden.has(x.path + ':' + x.raw));
-    if (!rows.length) { el(list, 'div', 'vs-empty', 'Nothing due today. Nothing overdue.'); return; }
-    for (const item of rows.slice(0, 6)) {
-      const row = el(list, 'div', 'vs-rrow vs-task' + (item.due < today ? ' is-late' : ''));
-      const tickBtn = button(row, 'vs-rtick', null, () => tickTask(item), null);
-      tickBtn.setAttribute('aria-label', 'Mark done: ' + item.text);
-      const body = button(row, 'vs-row-body vs-task-body', null, e => openTask(item, e));
-      el(body, 'div', 'vs-row-name', item.text);
-      const note = item.path.slice(item.path.lastIndexOf('/') + 1).replace(/\.md$/, '');
-      const late = TK.daysOverdue(item.due, today);
-      el(body, 'div', 'vs-row-sub', note + ' · ' + (late > 0 ? `${late} day${late === 1 ? '' : 's'} overdue` : 'due today'));
-    }
-    if (rows.length > 6) el(card, 'div', 'vs-card-foot', `+${rows.length - 6} more in Task Dashboard`);
+  function renderTasks() { emit(); }
+
+  function openTaskDashboard() {
+    if (!A.resolveNote(app, 'Task Dashboard')) new Notice('Vista: no "Task Dashboard" note to open.');
+    else A.openNote(app, settings(), 'Task Dashboard');
   }
 
   async function openTask(item, e) {
@@ -1187,53 +914,7 @@ function mountDashboard(view) {
   /* Everything due, topped up with what is next. Reading, ticking and
      snoozing all go through Rhythm's api (src/rhythm-api.js) — Vista never
      opens the reminders note. */
-  function renderNudge(card) {
-    card = card || colsEl.querySelector('.vs-nudge');
-    if (!card) return;
-    clear(card);
-    const n = state.nudge;
-    const head = el(card, 'div', 'vs-card-head');
-    el(head, 'span', 'vs-label', 'Reminders');
-    const c = n && n.counts;
-    el(head, 'span', 'vs-label vs-label-faint', c && c.due ? `${c.overdue} overdue · ${c.today} today` : 'from Rhythm');
-    el(head, 'span', 'vs-spacer');
-    editControls(head, 'nudge');
-    if (!(n && n.unavailable)) {
-      const add = button(head, 'vs-iconbtn vs-iconbtn-sm', null, () => A.runCommand(app, 'rhythm:reminders-add'), 'plus');
-      add.title = 'Add a reminder';
-      const open = button(head, 'vs-iconbtn vs-iconbtn-sm', null, () => A.runCommand(app, 'rhythm:open-reminders'), 'external-link');
-      open.title = 'Open reminders in Rhythm';
-    }
-    const list = el(card, 'div', 'vs-list');
-    if (!n) { el(list, 'div', 'vs-empty', 'Reading reminders…'); return; }
-    if (n.error) { el(list, 'div', 'vs-empty', n.error); return; }
-    const today = D.todayISO();
-    const rows = n.rows.filter(r => !state.hidden.has('nudge:' + NU.keyOf(r)));
-    if (!rows.length) {
-      el(list, 'div', 'vs-empty', n.counts.open ? 'Nothing due. Nothing coming.' : 'No reminders yet.');
-    }
-    /* Shaped like the Rhythm card — round tick, name, a when-pill on the
-       right — but the tick and the row do different things here: the tick
-       completes, the rest opens the reminder. */
-    for (const item of rows) {
-      const late = NU.bucketOf(item, today) === 'overdue';
-      const row = el(list, 'div', 'vs-rrow vs-nrow' + (late ? ' is-late' : '') + (NU.isUrgent(item) ? ' is-urgent' : ''));
-      const tick = button(row, 'vs-rtick', null, () => tickNudge(item), null);
-      tick.title = 'Mark done';
-      tick.setAttribute('aria-label', 'Mark done: ' + item.title);
-      const body = button(row, 'vs-row-body vs-nrow-body', null, () => openReminder(item));
-      body.title = 'Open this reminder';
-      el(body, 'div', 'vs-row-name', item.title);
-      const sub = NU.subLabel(item);
-      if (sub) el(body, 'div', 'vs-row-sub', sub);
-      el(row, 'span', 'vs-rwhen' + (late ? ' is-late' : ''), NU.shortWhen(item, today));
-    }
-    const foot = el(card, 'div', 'vs-card-foot');
-    const bits = [];
-    if (n.more) bits.push(`+${n.more} more in Rhythm`);
-    else if (n.counts.someday) bits.push(`${n.counts.someday} with no date`);
-    foot.textContent = bits.join(' · ');
-  }
+  function renderNudge() { emit(); }
 
   /* Tapping a reminder opens what the line actually says, and the few things
      worth doing about it from here. Every write still goes through Rhythm. */
@@ -1345,101 +1026,11 @@ function mountDashboard(view) {
 
   /* ---- next gym session --------------------------------------------------- */
 
-  function renderGym(card) {
-    card = card || colsEl.querySelector('.vs-gym');
-    if (!card) return;
-    clear(card);
-    const g = state.gym;
-    const head = el(card, 'div', 'vs-card-head');
-    el(head, 'span', 'vs-label', 'Gym');
-    el(head, 'span', 'vs-label vs-label-faint', 'next session');
-    el(head, 'span', 'vs-spacer');
-    editControls(head, 'gym');
-    const log = button(head, 'vs-iconbtn vs-iconbtn-sm', null, () => A.runCommand(app, 'gym-app:log-workout'), 'dumbbell');
-    log.title = 'Log a workout';
-    const open = button(head, 'vs-iconbtn vs-iconbtn-sm', null, () => A.runCommand(app, 'gym-app:open-gym'), 'external-link');
-    open.title = 'Open Gym';
-    if (!g) { el(card, 'div', 'vs-empty', 'Reading plans…'); return; }
-    if (!g.available) { el(card, 'div', 'vs-empty', 'No plans yet.'); return; }
-    if (g.next) {
-      const when = el(card, 'div', 'vs-gym-when' + (g.next.when === 'Today' ? ' is-today' : ''), g.next.when);
-      when.title = g.next.date;
-      for (const sn of g.next.sessions) {
-        const row = el(card, 'div', 'vs-gym-session');
-        el(row, 'div', 'vs-gym-day', sn.day);
-        el(row, 'div', 'vs-row-sub', sn.plan + (sn.items ? ` · ${sn.items} exercise${sn.items === 1 ? '' : 's'}` : ''));
-      }
-    } else el(card, 'div', 'vs-empty', 'Nothing scheduled this week.');
-    const foot = el(card, 'div', 'vs-card-foot');
-    const bits = [];
-    if (g.doneToday.length) bits.push(`Done today: ${g.doneToday.join(', ')}`);
-    if (g.last) bits.push(`Last: ${g.last.day || g.last.plan}${g.last.daysAgo === 0 ? ' today' : g.last.daysAgo === 1 ? ' yesterday' : ` ${g.last.daysAgo}d ago`}`);
-    foot.textContent = bits.join(' · ');
-  }
+  function renderGym() { emit(); }
 
   /* ---- budget, from the Budget plugin's files --------------------------- */
 
-  function renderBudget(card) {
-    card = card || colsEl.querySelector('.vs-budget');
-    if (!card) return;
-    clear(card);
-    const b = state.budget;
-    const head = el(card, 'div', 'vs-card-head');
-    el(head, 'span', 'vs-label', 'Budget');
-    el(head, 'span', 'vs-label vs-label-faint', b && b.periodLabel ? b.periodLabel : 'this period');
-    el(head, 'span', 'vs-spacer');
-    editControls(head, 'budget');
-    const open = button(head, 'vs-iconbtn vs-iconbtn-sm', null, () => A.runCommand(app, 'budget-app:open-budget'), 'external-link');
-    open.title = 'Open Budget';
-    if (!b) {
-      el(card, 'div', 'vs-budget-num', '…');
-      el(card, 'div', 'vs-card-foot', state.budgetBusy ? 'Reading the budget…' : '');
-      return;
-    }
-    if (b.error) { el(card, 'div', 'vs-empty', b.error); return; }
-    const h = budgetHeadline(b);
-    /* Locked: say so and stop — budgetHeadline's header says why nothing
-       else may be drawn. The way in is the Budget plugin's own gate. */
-    if (h.state === 'locked') {
-      el(card, 'div', 'vs-empty', h.label);
-      el(card, 'div', 'vs-card-foot', 'Open Budget and tap Enter budget to show it here.');
-      return;
-    }
-    const num = el(card, 'div', 'vs-budget-num' + (h.over ? ' is-over' : ''), BG.money(h.amount, b.currency));
-    num.title = h.state === 'noBudget'
-      ? `${BG.money(b.spent, b.currency)} spent — nothing is budgeted for this period yet`
-      : `${BG.money(b.spent, b.currency)} spent of ${BG.money(b.budgeted, b.currency)} budgeted`;
-    el(card, 'div', 'vs-budget-lbl', h.label);
-    if (h.meter) {
-      const meter = el(card, 'div', 'vs-meter' + (h.over ? ' is-over' : ''));
-      const max = Math.max(b.spent, b.budgeted, 1);
-      const fill = el(meter, 'div', 'vs-meter-fill');
-      fill.style.width = Math.min(100, (b.spent / max) * 100).toFixed(1) + '%';
-      if (b.budgeted > 0 && b.spent > b.budgeted) { const mark = el(meter, 'div', 'vs-meter-mark'); mark.style.left = ((b.budgeted / max) * 100).toFixed(1) + '%'; }
-    }
-    const sub = el(card, 'div', 'vs-budget-sub');
-    /* With no budget the big number already IS the spend; the line under it
-       names it, in the hero's own word for that figure. */
-    sub.textContent = (h.state === 'noBudget' ? 'Total spent' : `${BG.money(b.spent, b.currency)} spent of ${BG.money(b.budgeted, b.currency)}`)
-      + (b.daysLeft > 0 ? ` · ${b.daysLeft} day${b.daysLeft === 1 ? '' : 's'} left` : '');
-    if (b.overCats.length) {
-      const list = el(card, 'div', 'vs-budget-over');
-      for (const c of b.overCats.slice(0, 3)) {
-        const row = el(list, 'div', 'vs-budget-over-row');
-        el(row, 'span', 'vs-budget-over-name', c.category);
-        el(row, 'span', 'vs-budget-over-amt', BG.money(c.over, b.currency) + ' over');
-      }
-      if (b.overCats.length > 3) el(list, 'div', 'vs-budget-over-more', `+${b.overCats.length - 3} more over`);
-    }
-    const foot = el(card, 'div', 'vs-card-foot');
-    /* The Budget plugin's own figure carries its hero's caveats as sentences;
-       Vista's fallback count names what it left out. */
-    const fromApp = b.source === 'budget-app';
-    const notes = fromApp ? (b.notes || []).slice() : [];
-    if (!fromApp && b.uncategorised) notes.push(`${b.uncategorised} uncategorised`);
-    if (!fromApp && b.foreign) notes.push(`${b.foreign} foreign-currency rows left out`);
-    foot.textContent = (fromApp ? `From Budget, as of ${b.asOfLabel}` : `Vista's own count from the Budget files, as of ${b.asOfLabel}`) + (notes.length ? ' · ' + notes.join(' · ') : '');
-  }
+  function renderBudget() { emit(); }
 
   /* The Budget plugin builds a NEW api object each time it is reloaded,
      switched off and on, or updated; a subscription made to the old one never
@@ -1541,54 +1132,7 @@ function mountDashboard(view) {
     if (before !== rhythmShown()) renderCols(); else renderRhythm();
   }
 
-  function renderRhythm(card) {
-    card = card || colsEl.querySelector('.vs-rhythm');
-    if (!card) return;
-    const t = state.rhythm;
-    if (!t) return;
-    clear(card);
-    const head = el(card, 'div', 'vs-card-head');
-    el(head, 'span', 'vs-label', 'Today');
-    el(head, 'span', 'vs-label vs-label-faint', 'from Rhythm');
-    el(head, 'span', 'vs-spacer');
-    editControls(head, 'rhythm');
-    if (t.unavailable) {
-      const ul = el(card, 'div', 'vs-list');
-      el(ul, 'div', 'vs-empty', rhythmUnavailableText(t.unavailable, 'practices'));
-      return;
-    }
-    const open = button(head, 'vs-iconbtn vs-iconbtn-sm', null, () => A.runCommand(app, 'rhythm:open'), 'external-link');
-    open.title = 'Open Rhythm';
-    const list = el(card, 'div', 'vs-list');
-    const rows = overlayPending(t.focus, state.rhythmPending);
-    if (!rows.length) {
-      /* Rhythm's own words for an empty day (page-today.js), so the two
-         surfaces never say different things about the same state. */
-      const h = RH.emptyLabel(t);
-      if (h) {
-        el(list, 'div', 'vs-empty', h.line);
-        el(list, 'div', 'vs-empty vs-empty-sub', h.rest);
-      }
-    }
-    for (const r of rows) {
-      const row = button(list, 'vs-rrow' + (r.done ? ' is-done' : ''), null, () => tickRhythm(r, !r.done));
-      row.setAttribute('aria-pressed', r.done ? 'true' : 'false');
-      const tickEl = el(row, 'span', 'vs-rtick');
-      if (r.done) icon(tickEl, 'check');
-      const body = el(row, 'div', 'vs-row-body');
-      el(body, 'div', 'vs-row-name', r.name);
-      el(body, 'div', 'vs-row-sub', [r.area, r.reason].filter(Boolean).join(' · '));
-      if (r.whenLabel) el(row, 'span', 'vs-rwhen', r.whenLabel);
-    }
-    const foot = el(card, 'div', 'vs-card-foot');
-    const bits = [];
-    /* With nothing in the list the hero line above already says what is left. */
-    if (t.later && rows.length) bits.push(`${t.later} more when there's space`);
-    if (t.done) bits.push(`${t.done} done today`);
-    /* Rhythm's own label, so its streakMode (off / weeks / days) is honoured. */
-    if (t.streakLabel) bits.push(t.streakLabel);
-    foot.textContent = bits.join(' · ');
-  }
+  function renderRhythm() { emit(); }
 
   /* `row` is the focus row as Rhythm gave it; its `ref` goes straight back
      and Rhythm re-checks it before it writes. */
@@ -1674,87 +1218,37 @@ function mountDashboard(view) {
     return out;
   }
 
+  /* Which cards are on the page, in order. Rhythm is read asynchronously, so
+     the cards are decided from what has been read. The first reads are
+     started here if nothing has started them (start() normally has, and waits
+     briefly for them, so the cards are there on first paint); when one lands
+     the columns are decided again. */
   function renderCols() {
-    clear(colsEl);
     const s = settings();
-    /* Rhythm is read asynchronously, so the cards are decided from what has
-       been read. The first reads are started here if nothing has started them
-       (start() normally has, and waits briefly for them, so the cards are
-       there on first paint); when one lands the columns are drawn again. */
     if (state.rhythm === null && !rhythmKicked && s.showRhythm !== false) {
       rhythmKicked = true;
       rhythmToday().then(() => { if (!stopped) renderCols(); });
     }
     if (state.nudge === null && !state.nudgeBusy && s.showNudge !== false) gatherNudge(false);
-    const showRhythm = rhythmShown();
-    const showBudget = showBudgetCard(app, s);
-    const showTasks = s.showTasks !== false;
     const showGym = s.showGym !== false && !!app.vault.getFolderByPath((s.gymFolder || 'Gym').replace(/^\/+|\/+$/g, '') + '/Plans');
-    const showNudge = nudgeShown();
-    const show = { budget: showBudget, rhythm: showRhythm, tasks: showTasks, nudge: showNudge, gym: showGym, recent: s.showRecent !== false, stats: s.showStats !== false };
-    const render = { budget: () => { renderBudget(sizedCard('budget', 'vs-budget')); gatherBudget(false); }, rhythm: () => renderRhythm(sizedCard('rhythm', 'vs-rhythm')), tasks: () => renderTasks(sizedCard('tasks', 'vs-tasks')), nudge: () => { renderNudge(sizedCard('nudge', 'vs-nudge')); gatherNudge(false); }, gym: () => renderGym(sizedCard('gym', 'vs-gym')), recent: () => renderRecent(sizedCard('recent', 'vs-recent')), stats: () => renderStats(sizedCard('stats', 'vs-stats')) };
-    for (const key of widgetOrder()) if (show[key]) render[key]();
-    colsEl.classList.toggle('is-hidden', !colsEl.firstChild);
+    const show = { budget: showBudgetCard(app, s), rhythm: rhythmShown(), tasks: s.showTasks !== false, nudge: nudgeShown(), gym: showGym, recent: s.showRecent !== false, stats: s.showStats !== false };
+    state.cols = widgetOrder().filter(k => show[k]);
+    emit();
+    if (show.budget) gatherBudget(false);
+    if (show.nudge) gatherNudge(false);
   }
 
-  function renderRecent(card) {
-    card = card || colsEl.querySelector('.vs-recent');
-    if (!card) return;
-    clear(card);
-    const head = el(card, 'div', 'vs-card-head');
-    el(head, 'span', 'vs-label', 'Recent');
-    el(head, 'span', 'vs-spacer');
-    editControls(head, 'recent');
-    const list = el(card, 'div', 'vs-list');
-    const files = recentFiles();
-    if (!files.length) { el(list, 'div', 'vs-empty', 'Nothing opened yet.'); return; }
-    const now = Date.now();
-    for (const f of files) {
-      const row = button(list, 'vs-row', null, e => A.openFile(app, settings(), f, e.metaKey || e.ctrlKey ? 'tab' : undefined));
-      icon(row, S.fileIcon(f.extension));
-      const body = el(row, 'div', 'vs-row-body');
-      el(body, 'div', 'vs-row-name', f.basename);
-      const slash = f.path.lastIndexOf('/');
-      el(body, 'div', 'vs-row-sub', slash > 0 ? f.path.slice(0, slash) : '/');
-      el(row, 'div', 'vs-row-time', D.relTime(f.stat ? f.stat.mtime : now, now));
-    }
-  }
+  function renderRecent() { emit(); }
 
-  function renderStats(card) {
-    card = card || colsEl.querySelector('.vs-stats');
-    if (!card) return;
-    clear(card);
-    const head = el(card, 'div', 'vs-card-head');
-    el(head, 'span', 'vs-label', 'Vault');
-    el(head, 'span', 'vs-spacer');
-    editControls(head, 'stats');
-    const refresh = button(head, 'vs-iconbtn vs-iconbtn-sm' + (state.statsBusy ? ' is-busy' : ''), null, () => gatherStats(true), 'refresh-cw');
-    refresh.title = 'Recount';
+  function renderStats() { emit(); }
+
+  function showOrphans() {
     const st = state.stats;
-    const grid = el(card, 'div', 'vs-stat-grid');
-    const cell = (value, label, onClick, title) => {
-      const c = onClick ? button(grid, 'vs-stat is-link', null, onClick) : el(grid, 'div', 'vs-stat');
-      el(c, 'div', 'vs-stat-value', st ? value : '…');
-      el(c, 'div', 'vs-stat-label', label);
-      if (title) c.title = title;
-      return c;
-    };
-    cell(st && fmtNum(st.notes), 'Notes');
-    cell(st && fmtNum(st.words), 'Words');
-    cell(st && fmtNum(st.tasksOpen), 'Open tasks', null, st ? `${st.tasksDone} done` : '');
-    cell(st && fmtNum(st.links), 'Links');
-    cell(st && fmtNum(st.tags), 'Tags', null, st && st.topTags.length ? st.topTags.join('  ') : '');
-    cell(st && fmtNum(st.orphans.length), 'Orphans', st ? () => new ListModal(app, 'Notes with no links in or out', st.orphans, p => A.openNote(app, settings(), p)).open() : null, 'Notes nothing links to, that link to nothing');
-    cell(st && fmtNum(st.journalStreak), st && st.journalStreak === 1 ? 'Day of journal' : 'Journal streak', null, 'Days in a row with a journal note');
-    cell(st && fmtNum(st.modifiedToday), 'Edited today', null, st ? `${st.createdToday} created today · ${st.createdWeek} this week` : '');
-    const foot = el(card, 'div', 'vs-card-foot');
-    if (st) {
-      foot.textContent = `${fmtNum(st.attachments)} attachments · ${fmtNum(st.folders)} folders · ${fmtBytes(st.size)}`;
-      if (st.unresolved.length) {
-        const u = button(foot, 'vs-inline-link', `${st.unresolved.length} unresolved link${st.unresolved.length === 1 ? '' : 's'}`, () => new ListModal(app, 'Links that point nowhere yet', st.unresolved, null).open());
-        foot.insertBefore(document.createTextNode(' · '), u);
-      }
-    } else foot.textContent = state.statsBusy ? 'Counting…' : '';
+    if (st) new ListModal(app, 'Notes with no links in or out', st.orphans, p => A.openNote(app, settings(), p)).open();
+  }
+  function showUnresolved() {
+    const st = state.stats;
+    if (st) new ListModal(app, 'Links that point nowhere yet', st.unresolved, null).open();
   }
 
   const tick = () => new Promise(r => setTimeout(r, 0));
@@ -1763,8 +1257,9 @@ function mountDashboard(view) {
     if (state.statsBusy) return;
     const cached = plugin._statsCache;
     if (!force && cached && Date.now() - cached.at < STATS_FRESH_MS) {
-      state.stats = cached.stats; renderStats();
-      if (plugin._sideCache) { state.tasks = plugin._sideCache.tasks; state.gym = plugin._sideCache.gym; renderTasks(); renderGym(); }
+      state.stats = cached.stats;
+      if (plugin._sideCache) { state.tasks = plugin._sideCache.tasks; state.gym = plugin._sideCache.gym; }
+      renderStats();
       return;
     }
     state.statsBusy = true;
@@ -1837,10 +1332,10 @@ function mountDashboard(view) {
 
   function applyBackground(photoPath) {
     const s = settings();
-    root.classList.toggle('is-plain', s.background === 'none');
+    state.plain = s.background === 'none';
     const dim = Math.max(0, Math.min(0.85, Number(s.dim) || 0));
-    veil.style.setProperty('--vs-dim-top', String(Math.max(0, dim)));
-    veil.style.setProperty('--vs-dim-bot', String(Math.min(0.92, dim * 1.35 + 0.08)));
+    state.dimTop = Math.max(0, dim);
+    state.dimBot = Math.min(0.92, dim * 1.35 + 0.08);
     const blur = Math.max(0, Math.min(30, Number(s.blur) || 0));
     if (s.background === 'none') { setLayer(null, null); state.photo = null; setPhotoLabel(''); return; }
     if (s.background === 'gradient') { setLayer(null, B.gradientLayers(s.gradient)); state.photo = null; setPhotoLabel(''); return; }
@@ -1870,19 +1365,22 @@ function mountDashboard(view) {
      there; joining them into one background-image string put a bare colour
      at the top level of that comma list, which CSS treats as invalid and
      drops the WHOLE property (5 of 6 presets only ever painted Ocean, the
-     one preset with no transparent gaps to fill). */
+     one preset with no transparent gaps to fill). The two layers cross-fade:
+     the next one is filled and brought to the front. */
   function setLayer(url, gradient, blur) {
-    const next = (bgFront + 1) % 2;
-    const layer = bgLayers[next];
-    layer.style.backgroundImage = url ? `url("${url}")` : (gradient ? gradient.image : '');
-    layer.style.backgroundColor = url || !gradient ? '' : (gradient.color || '');
-    layer.style.filter = blur ? `blur(${blur}px)` : '';
-    layer.style.webkitFilter = layer.style.filter;
-    bgLayers.forEach((l, i) => l.classList.toggle('is-front', i === next));
-    bgFront = next;
+    const next = (state.bgFront + 1) % 2;
+    const layers = state.bgLayers.slice();
+    layers[next] = {
+      image: url ? `url("${url}")` : (gradient ? gradient.image : ''),
+      color: url || !gradient ? '' : (gradient.color || ''),
+      filter: blur ? `blur(${blur}px)` : '',
+    };
+    state.bgLayers = layers;
+    state.bgFront = next;
+    emit();
   }
 
-  function setPhotoLabel(text) { if (photoLabel) photoLabel.textContent = text; }
+  function setPhotoLabel(text) { state.photoLabel = text; emit(); }
 
   function effectOpts() {
     const s = settings();
@@ -1892,22 +1390,12 @@ function mountDashboard(view) {
   function applyEffect() {
     const o = effectOpts();
     if (fx) { fx.setLeafPalette(o.leafPalette); fx.setIntensity(o.intensity); fx.setType(o.type, o.hour); }
-    else fx = E.startEffect(canvas, o);
+    else if (refs.canvas) fx = E.startEffect(refs.canvas, o);
   }
 
   function renderFoot() {
-    clear(footEl);
-    photoLabel = el(footEl, 'span', 'vs-foot-text', state.photo ? B.photoTitle(state.photo) : '');
-    el(footEl, 'span', 'vs-spacer');
-    const s = settings();
-    if (s.background === 'photos') {
-      const b = button(footEl, 'vs-iconbtn', null, () => ctl.nextPhoto(), 'shuffle');
-      b.title = 'Next photo';
-    }
-    const fxBtn = button(footEl, 'vs-iconbtn', null, e => effectMenu(e), 'sparkles');
-    fxBtn.title = 'Background effect';
-    const cog = button(footEl, 'vs-iconbtn', null, () => openSettings(), 'settings');
-    cog.title = 'Vista settings';
+    state.photoLabel = state.photo ? B.photoTitle(state.photo) : '';
+    emit();
   }
 
   function effectMenu(e) {
@@ -1949,7 +1437,6 @@ function mountDashboard(view) {
     applyBackground();
     applyEffect();
     gatherStats(false);
-    captureEl.classList.toggle('is-hidden', settings().showCapture === false);
     loadWeather(false);
   }
 
@@ -1982,8 +1469,27 @@ function mountDashboard(view) {
      away, so the clock would otherwise show the time we left. */
   function onVisible() { if (!stopped && document.visibilityState === 'visible') { renderHeader(); checkDateRollover(); } }
 
+  /* What the React screen (src/ui/App.jsx) reads and calls. */
+  const ui = {
+    subscribe, snapshot, state, refs, settings, app, plugin, isMobile, reduced,
+    vaultName, currentWeather, weatherPlace, calendarMarks, allRows, widgetSize, widgetOrder, recentFiles, hiddenItems,
+    WIDGET_NAME, WIDGET_FLAG, budgetHeadline, overlayPending, rhythmUnavailableText, dayTapAction,
+    toggleCalendar, shiftCalendar, openDay, toggleWeather, loadWeather, openMoreWeather,
+    setQuery, onSearchKey, showResults, select, openRow, capture,
+    setEditing, setFlag, setGroupHidden, widgetMenu, startDrag,
+    addTile, tileClick, removeTile, startTileDrag, tileMenu, toggleGroup,
+    tickTask, openTask, openTaskDashboard,
+    tickNudge, openReminder, tickRhythm, gatherStats, showOrphans, showUnresolved,
+    runCommand: id => A.runCommand(app, id),
+    openRecent: (f, e) => A.openFile(app, settings(), f, e && (e.metaKey || e.ctrlKey) ? 'tab' : undefined),
+    effectMenu, openSettings,
+    nextPhoto: () => ctl.nextPhoto(),
+    setCanvas(node) { refs.canvas = node; },
+  };
+
   const ctl = {
     state,
+    ui,
     async start() {
       buildShell();
       buildIndex();
@@ -2030,6 +1536,8 @@ function mountDashboard(view) {
         /* Coming back to the app (mobile especially) doesn't always pass
            through the 15s tick before the user sees the page again. */
         if (app.workspace.on) view.registerEvent(app.workspace.on('active-leaf-change', () => { if (!stopped) checkDateRollover(); }));
+        /* Obsidian switched between light and dark (or another theme). */
+        if (app.workspace.on) view.registerEvent(app.workspace.on('css-change', () => { if (!stopped) syncTheme(); }));
       }
       /* The Budget plugin says when its own data reloaded — independent of
          Vista's budgetFolder setting, which the modify watcher above relies on.
@@ -2047,7 +1555,7 @@ function mountDashboard(view) {
       if (typeof document !== 'undefined' && document.addEventListener) {
         document.addEventListener('visibilitychange', onVisible);
       }
-      if (!isMobile) setTimeout(() => { if (!stopped && searchInput) searchInput.focus(); }, 60);
+      if (!isMobile) setTimeout(() => { if (!stopped && refs.searchInput) refs.searchInput.focus(); }, 60);
     },
     stop() {
       stopped = true;
@@ -2063,11 +1571,16 @@ function mountDashboard(view) {
       plugin._budgetCache = budgetCacheAfterStop(plugin._budgetCache);
       if (nudgeTimer) clearTimeout(nudgeTimer);
       rhythmLink.stop();
-      root.classList.remove('vs-app', 'is-plain');
-      clear(root);
+      if (ro) { ro.disconnect(); ro = null; }
+      if (mo) { mo.disconnect(); mo = null; }
+      root.removeEventListener('mousedown', onRootMouseDown);
+      root.removeEventListener('keydown', onRootKeyDown);
+      if (unmountUi) { unmountUi(); unmountUi = null; }
+      listeners.clear();
+      root.classList.remove('vs-root');
     },
-    refresh() { if (stopped) return; renderHeader(); renderTiles(); renderCols(); renderFoot(); applyBackground(); applyEffect(); captureEl.classList.toggle('is-hidden', settings().showCapture === false); loadWeather(false); },
-    focusSearch() { if (searchInput) { searchInput.focus(); searchInput.select(); } },
+    refresh() { if (stopped) return; renderHeader(); renderTiles(); renderCols(); renderFoot(); applyBackground(); applyEffect(); loadWeather(false); },
+    focusSearch() { if (refs.searchInput) { refs.searchInput.focus(); refs.searchInput.select(); } },
     nextPhoto() {
       if (settings().background !== 'photos') return;
       refreshPhotos();
@@ -2088,5 +1601,5 @@ function mountDashboard(view) {
 
 module.exports = {
   mountDashboard, dayTapAction, mergeWidgetOrder, budgetHeadline, budgetCacheAfterStop,
-  showBudgetCard, taskRefusedNotice, rhythmRefusedNotice, overlayPending, settledPending, dropSettled,
+  showBudgetCard, taskRefusedNotice, rhythmRefusedNotice, rhythmUnavailableText, overlayPending, settledPending, dropSettled,
 };

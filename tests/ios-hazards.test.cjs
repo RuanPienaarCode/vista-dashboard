@@ -1,8 +1,12 @@
 'use strict';
 /* Bundle-safety gates for the real mobile floor (iOS 15 WebKit):
    1. no lookbehind regex literals in src/;  2. no Node APIs in src/;
-   3. no innerHTML assignment;  4. the built main.js (when present) evaluates
-   against an obsidian stub and exports a Plugin subclass. */
+   3. no innerHTML assignment (nor React's dangerouslySetInnerHTML), and no
+      .at() / findLast / structuredClone (iOS 15.4+);  4. the built main.js
+   (when present) evaluates against an obsidian stub and exports a Plugin
+   subclass, requires nothing but `obsidian`, carries React's production
+   build, and stays a size the phone loads comfortably. src/ui (the React
+   screen, .jsx) is held to the same rules. */
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -12,8 +16,11 @@ const root = path.join(__dirname, '..');
 const srcDir = path.join(root, 'src');
 const NODE_REQUIRES = /require\(\s*['"](?:node:)?(fs|path|os|child_process|crypto|http|https|net|electron)['"]\s*\)/;
 
-for (const f of fs.readdirSync(srcDir).filter(f => f.endsWith('.js'))) {
+for (const f of fs.readdirSync(srcDir, { recursive: true }).map(String).filter(f => /\.jsx?$/.test(f))) {
   const text = fs.readFileSync(path.join(srcDir, f), 'utf8');
+  const code = text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+  assert.ok(!/dangerouslySetInnerHTML|insertAdjacentHTML|outerHTML\s*=/.test(code), `${f}: HTML injection API`);
+  assert.ok(!/\.at\(\s*-?\d|\.findLast(Index)?\(|\bstructuredClone\(/.test(code), `${f}: .at() / findLast / structuredClone need iOS 15.4+`);
   assert.ok(!text.includes('(?<'), `${f}: lookbehind/named-group regex literal — iOS 15 fatal`);
   assert.ok(!NODE_REQUIRES.test(text), `${f}: Node API require — mobile fatal`);
   assert.ok(!/\.innerHTML\s*=/.test(text), `${f}: innerHTML assignment — build DOM instead`);
@@ -38,6 +45,11 @@ if (fs.existsSync(bundlePath)) {
     const exported = require(bundlePath);
     assert.strictEqual(typeof exported, 'function', 'bundle must export the plugin class');
     assert.ok(exported.prototype instanceof stub.Plugin, 'export must extend obsidian.Plugin');
+    const required = [...new Set([...text.matchAll(/\brequire\(\s*["'`]([^"'`]+)["'`]\s*\)/g)].map(m => m[1]))];
+    assert.deepStrictEqual(required.filter(n => n !== 'obsidian'), [], 'main.js requires only obsidian');
+    assert.ok(!/\bwindow\.require\b|\b__dirname\b/.test(text), 'main.js: no Node globals');
+    assert.ok(!/process\.env\.NODE_ENV/.test(text), 'main.js: NODE_ENV defined at build (React production)');
+    assert.ok(text.length < 1600 * 1024, `main.js is ${(text.length / 1024).toFixed(0)} KB: keep it under 1.6 MB for the phone`);
   } finally {
     Module._load = origLoad;
   }

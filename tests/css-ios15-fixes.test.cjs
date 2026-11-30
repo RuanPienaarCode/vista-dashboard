@@ -1,12 +1,15 @@
 'use strict';
 /* Guards for the 2026-09-27 mobile audit's runtime CSS findings (items 1-4).
-   Plain text assertions against src/styles.css — there's no CSS parser in
-   this repo (see tests/ios-hazards.test.cjs for the same style of check). */
+   Plain text assertions against src/styles.css and, since the dashboard
+   moved to React, the screen's own styles in src/ui/App.jsx — there's no CSS
+   parser in this repo (see tests/ios-hazards.test.cjs for the same style). */
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 
 const css = fs.readFileSync(path.join(__dirname, '..', 'src', 'styles.css'), 'utf8');
+const jsx = fs.readFileSync(path.join(__dirname, '..', 'src', 'ui', 'App.jsx'), 'utf8');
+const theme = fs.readFileSync(path.join(__dirname, '..', 'src', 'ui', 'theme.js'), 'utf8');
 
 /* Helper: pull the full declaration block for the first rule whose selector
    text CONTAINS `needle` (not an exact-match selector parser — good enough
@@ -22,10 +25,12 @@ function ruleContaining(needle) {
 /* --- 1: tile labels must wrap, and be capped so they can't grow the tile
    without bound. --- */
 {
-  const rule = ruleContaining('.vs-tile-label {');
-  assert.ok(/white-space:\s*normal/.test(rule), 'vs-tile-label must set white-space: normal — app.css\'s bare `button` rule sets nowrap, which inherits');
-  assert.ok(/-webkit-line-clamp:\s*2/.test(rule), 'vs-tile-label must clamp to 2 lines so a long label cannot grow the tile unbounded');
-  assert.ok(/display:\s*-webkit-box/.test(rule) && /-webkit-box-orient:\s*vertical/.test(rule), 'line-clamp needs the -webkit-box/-webkit-box-orient pair (iOS 15 safe, no `line-clamp` standard fallback needed)');
+  const at = jsx.indexOf('className="vs-tile-label"');
+  assert.ok(at !== -1, 'the tile label is drawn in App.jsx');
+  const rule = jsx.slice(at, jsx.indexOf('}}>', at));
+  assert.ok(/whiteSpace:\s*'normal'/.test(rule), 'vs-tile-label must set white-space: normal — app.css\'s bare `button` rule sets nowrap, which inherits');
+  assert.ok(/WebkitLineClamp:\s*'2'/.test(rule), 'vs-tile-label must clamp to 2 lines so a long label cannot grow the tile unbounded');
+  assert.ok(/display:\s*'-webkit-box'/.test(rule) && /WebkitBoxOrient:\s*'vertical'/.test(rule), 'line-clamp needs the -webkit-box/-webkit-box-orient pair (iOS 15 safe, no `line-clamp` standard fallback needed)');
 }
 
 /* --- 2: modal action rows (TileModal + ReminderModal) must wrap instead of
@@ -41,18 +46,21 @@ function ruleContaining(needle) {
    loses EVERY focus ring in the app (an unknown pseudo-class invalidates
    the whole rule, not just that selector). --- */
 {
-  assert.ok(/:focus-visible\s*\{/.test(css), 'the :focus-visible rule itself should still be present');
+  assert.ok(/_focusVisible:\s*\{\s*outline:\s*`2px solid \$\{t\.accent\}`/.test(jsx), 'the :focus-visible ring is still drawn on every button (btn() in App.jsx)');
   const supportsAt = css.indexOf('@supports not selector(:focus-visible)');
   assert.ok(supportsAt !== -1, 'missing the @supports not selector(:focus-visible) fallback block');
   const block = css.slice(supportsAt, css.indexOf('}\n}', supportsAt) + 3);
   assert.ok(/\.vs-app \.vs-page button:focus\s*\{/.test(block), 'fallback block must restyle :focus (not :focus-visible) with the same ring');
-  assert.ok(/outline:\s*2px solid var\(--vs-accent\)/.test(block), 'fallback ring must match the :focus-visible one (same colour/width)');
+  const accent = /accent:\s*'(#[0-9a-f]{6})'/i.exec(theme)[1];
+  assert.ok(new RegExp(`outline:\\s*2px solid ${accent}`, 'i').test(block), 'fallback ring must match the :focus-visible one (the glass accent, 2px)');
+  assert.ok(/is-plain[^{]*button:focus\s*\{\s*outline-color:\s*var\(--text-accent\)/.test(block), 'and the plain look\'s accent');
 }
 
 /* --- 4: capture input must be >= 16px or iOS auto-zooms the page on focus. --- */
 {
-  const rule = ruleContaining('.vs-capture-input, .vs-app input.vs-capture-input:hover');
-  const m = /font-size:\s*(\d+(?:\.\d+)?)px/.exec(rule);
+  const at = jsx.indexOf('className="vs-capture-input"');
+  assert.ok(at !== -1, 'the capture input is drawn in App.jsx');
+  const m = /inputCss\(t,\s*'(\d+(?:\.\d+)?)px'/.exec(jsx.slice(at, jsx.indexOf('/>', at)));
   assert.ok(m, 'vs-capture-input rule must set an explicit font-size');
   assert.ok(Number(m[1]) >= 16, `vs-capture-input font-size is ${m[1]}px — must be >= 16px to sit at/above iOS's auto-zoom threshold`);
 }

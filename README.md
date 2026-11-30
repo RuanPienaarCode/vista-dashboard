@@ -38,7 +38,12 @@ Put jpg, png, webp, gif or avif files in the folder named in Settings (default `
 ./build.sh          # bundle src/ → main.js, copy src/styles.css → styles.css, run the guard suite
 ./scripts/deploy.sh # copy the three artifacts into the vault and prove them byte-identical
 npm run preview     # build the browser harness; serve the repo root and open /_preview/preview.html
+node scripts/shots.mjs [dir]   # screenshots of every look and state under Obsidian's app.css
 ```
+
+The dashboard is drawn with React 18 and Chakra UI v3. `src/dashboard.js` is the controller (state, reads, timers, what each tap does); `src/ui/App.jsx` draws it, `src/ui/theme.js` holds the glass and plain tones, `src/ui/scope.js` keeps every style rule under the view's `.vs-root`, and `src/ui/mount.jsx` puts it in the view. Chakra runs with no CSS reset and no cascade layers, so Obsidian's own `app.css` stays in charge outside the view. The modals, menus, notices and settings tab are Obsidian's own. The layout follows the pane's width, not the window's. Chakra is imported as ESM only: its CommonJS build is four times the size and carries a regex the iPhone cannot parse. `tests/ios-hazards.test.cjs` checks that the bundle requires nothing but `obsidian`.
+
+`scripts/shots.mjs` borrows `playwright-core` from another project (`PW_FROM`, a package.json whose `node_modules` has it) and needs `_preview/app.css`, which `npm run preview` extracts from Obsidian.
 
 `scripts/deploy.sh` needs to know which vault to install into: set `VISTA_VAULT_PATH`, or write the vault's absolute path on one line in a `.vault-path` file at the repo root (gitignored). It stops with a message if neither is set. The preview uses the same setting only to borrow a few background photos; without it the harness runs on the gradient.
 

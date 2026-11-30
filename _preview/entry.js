@@ -1,4 +1,5 @@
-/* Harness entry: mounts the REAL dashboard (src/dashboard.js) on a fake
+/* Harness entry: mounts the REAL dashboard (src/dashboard.js and its React
+   screen, src/ui/App.jsx) on a fake
    plugin host with an in-memory, entirely generic vault.
      ?theme=light  → is-plain preview in light colours (background=none)
      ?bg=gradient|none   ?effect=leaves|snow|…   ?mobile=1   ?narrow=1
