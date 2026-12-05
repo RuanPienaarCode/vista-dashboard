@@ -104,27 +104,43 @@ function eachTaskLine(text, cb) {
   }
 }
 
-/* texts: Map(path -> text); globalFilter: '' or e.g. '#task';
-   skipPaths: notes another card already owns, so one task is never counted
-   twice on the same page. */
-function scanTasks(texts, today, globalFilter, skipPaths) {
+/* Every open task in one note that carries a due date, whatever today is and
+   whatever the global filter says — so the answer can be cached per note
+   (by mtime) and only a changed note is scanned again. `body` is kept for
+   the global filter and dropped by splitDue. */
+function dueTasksIn(path, text) {
+  const out = [];
+  eachTaskLine(text, (i, line, status, body) => {
+    if (!isOpenStatus(status)) return;
+    const f = peelFields(body, false);
+    if (f.due) out.push({ path, line: i, raw: line, text: cleanText(body), due: f.due, status, body });
+  });
+  return out;
+}
+
+/* dueTasksIn's items (from any number of notes) → { overdue, due } for
+   `today`, narrowed to lines carrying the global filter ('' or e.g. '#task').
+   Fresh objects: a caller may change them (toggleTask moves item.line). */
+function splitDue(items, today, globalFilter) {
   const overdue = [], due = [];
   const gf = (globalFilter || '').trim();
-  for (const [path, text] of texts) {
-    if (skipPaths && skipPaths.has(path)) continue;
-    eachTaskLine(text, (i, line, status, body) => {
-      if (!isOpenStatus(status)) return;
-      if (gf && !body.includes(gf)) return;
-      const f = peelFields(body, false);
-      if (!f.due) return;
-      const item = { path, line: i, raw: line, text: cleanText(body), due: f.due, status };
-      if (f.due < today) overdue.push(item);
-      else if (f.due === today) due.push(item);
-    });
+  for (const t of items) {
+    if (gf && !t.body.includes(gf)) continue;
+    const item = { path: t.path, line: t.line, raw: t.raw, text: t.text, due: t.due, status: t.status };
+    if (t.due < today) overdue.push(item);
+    else if (t.due === today) due.push(item);
   }
   overdue.sort((a, b) => a.due.localeCompare(b.due) || a.path.localeCompare(b.path) || a.line - b.line);
   due.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
   return { overdue, due };
+}
+
+/* texts: Map(path -> text); skipPaths: notes another card already owns, so
+   one task is never counted twice on the same page. */
+function scanTasks(texts, today, globalFilter, skipPaths) {
+  const items = [];
+  for (const [path, text] of texts) if (!(skipPaths && skipPaths.has(path))) items.push(...dueTasksIn(path, text));
+  return splitDue(items, today, globalFilter);
 }
 
 function daysOverdue(due, today) {
@@ -254,4 +270,4 @@ async function toggleTask(app, item) {
   return result;
 }
 
-module.exports = { scanTasks, cleanText, peelFields, daysOverdue, toggleTask, tasksApi, isOpenStatus, eachTaskLine, splitEol, joinEol, dominantEol, replaceLines, insertLinesAfter, TASK_RE, FENCE_RE };
+module.exports = { scanTasks, dueTasksIn, splitDue, cleanText, peelFields, daysOverdue, toggleTask, tasksApi, isOpenStatus, eachTaskLine, splitEol, joinEol, dominantEol, replaceLines, insertLinesAfter, TASK_RE, FENCE_RE };

@@ -33,6 +33,13 @@ function countTasks(text) {
   return { open, done };
 }
 
+/* What one note adds to the totals. Cached per note by the dashboard, so a
+   recount only reads the notes that changed. */
+function noteCounts(text) {
+  const t = countTasks(text);
+  return { words: countWords(text), open: t.open, done: t.done };
+}
+
 /* Consecutive days with a YYYY-MM-DD note, ending today or yesterday.
    Which notes ARE journal days is not decided here: it is src/actions.js's
    journalDays — the rule the calendar's dots and the capture box use — so the
@@ -73,7 +80,7 @@ function fmtBytes(b) {
    resolvedLinks: { srcPath: { dstPath: count } }
    unresolvedLinks: { srcPath: { linkText: count } }
    tagCounts: { '#tag': n }
-   texts: Map(path -> markdown) for the notes whose words/tasks are counted */
+   counts: noteCounts() for every note whose words and tasks are counted */
 function computeStats(input) {
   const files = input.files || [];
   const now = input.now || Date.now();
@@ -82,7 +89,6 @@ function computeStats(input) {
   const weekStart = dayStart.getTime() - 6 * 86400000;
   const resolved = input.resolvedLinks || {};
   const unresolved = input.unresolvedLinks || {};
-  const texts = input.texts || new Map();
 
   const notes = files.filter(f => f.extension === 'md');
   const attachments = files.filter(f => !ATTACH_SKIP.has(f.extension));
@@ -95,10 +101,8 @@ function computeStats(input) {
   }
 
   let words = 0, tasksOpen = 0, tasksDone = 0;
-  for (const t of texts.values()) {
-    words += countWords(t);
-    const c = countTasks(t);
-    tasksOpen += c.open; tasksDone += c.done;
+  for (const c of input.counts || []) {
+    words += c.words; tasksOpen += c.open; tasksDone += c.done;
   }
 
   let links = 0;
@@ -146,4 +150,4 @@ function computeStats(input) {
   };
 }
 
-module.exports = { computeStats, countWords, countTasks, journalStreak, fmtNum, fmtBytes };
+module.exports = { computeStats, noteCounts, countWords, countTasks, journalStreak, fmtNum, fmtBytes };

@@ -30,11 +30,8 @@ const DEFAULT_SETTINGS = {
   showStats: true,
   /* The three things Rhythm would put in front of you today. */
   showRhythm: true,
-  /* Left to spend this period, read from the Budget plugin's files. */
+  /* Left to spend this period, asked of the Budget plugin's api. */
   showBudget: true,
-  /* Blank until the user names the folder their Budget plugin keeps its files
-     in — the card stays off the page until then. */
-  budgetFolder: '',
   showRecent: true,
   recentCount: 6,
   /* Where daily notes live, for the "Today" tile and the journal streak.

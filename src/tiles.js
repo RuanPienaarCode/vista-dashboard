@@ -50,10 +50,16 @@ function normalizeTile(t) {
   };
 }
 
+/* The only schemes a link tile may open, checked when the tile is saved and
+   again when it runs (src/actions.js runTile). An allowlist, so `javascript:`,
+   `data:`, `file:` and anything else never reach window.open. */
+const SAFE_URL_RE = /^(?:https?|obsidian|mailto):/i;
+const LINK_RULE = 'Only web (http:// or https://), obsidian: and mailto: links open from a tile.';
+
 function validateTile(t) {
   const n = normalizeTile(t);
   if (n.kind !== 'daily' && !n.target) return 'Give the tile something to open.';
-  if (n.kind === 'url' && !/^https?:\/\/|^obsidian:\/\//i.test(n.target)) return 'A web link needs to start with http:// or https://.';
+  if (n.kind === 'url' && !SAFE_URL_RE.test(n.target)) return 'That link isn\'t allowed. ' + LINK_RULE;
   return null;
 }
 
@@ -68,4 +74,4 @@ function groupTiles(tiles) {
   return out.filter(o => o.tiles.length);
 }
 
-module.exports = { isTile, GROUPS, KINDS, DEFAULT_TILES, ICONS, resolveTiles, normalizeTile, validateTile, groupTiles, cloneTiles };
+module.exports = { SAFE_URL_RE, LINK_RULE, isTile, GROUPS, KINDS, DEFAULT_TILES, ICONS, resolveTiles, normalizeTile, validateTile, groupTiles, cloneTiles };

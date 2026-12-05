@@ -31,7 +31,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 require('./_stub.cjs');
-const { budgetHeadline, budgetCacheAfterStop } = require('../src/dashboard');
+const { budgetHeadline } = require('../src/dashboard');
 const BG = require('../src/budget');
 
 let checks = 0;
@@ -76,36 +76,14 @@ const PERIOD = {
     'no noBudget field: the old reading, unchanged (the plugin did not say there was no budget)');
 }
 
-/* ---- Vista's own fallback count is a figure, as before ---- */
-{
-  const own = BG.computeBudget({
-    today: TODAY, settings: { month_start_day: 1, currency: 'R' },
-    categories: [{ name: 'Food', type: 'food' }], accounts: [],
-    budgetRows: [{ category: 'Food', type: 'food', amount: 1000 }],
-    txFiles: [{ label: 'Cheque', month: '2026-09', rows: [{ date: '2026-09-05', cat: 'Food', amount: -300, excluded: false, split: '' }] }],
-  });
-  eq(budgetHeadline(own), { state: 'figure', amount: 700, label: 'Left to spend', over: false, meter: true },
-    "Vista's own reader carries no flags and reads as it always did");
-}
-
 /* ---- the cache across a stop ---- */
 {
-  const at = Date.now();
-  eq(budgetCacheAfterStop({ value: BG.mapApiPeriod(Object.assign({}, PERIOD, { budgeted: 1, spent: 0, left: 1 }), TODAY), at }), null,
-    "a Budget-plugin figure is dropped when the dashboard stops — no subscriber is left to hear the lock close");
-  eq(budgetCacheAfterStop({ value: { source: 'budget-app', locked: true }, at }), null,
-    'a cached lock is dropped too, or a gate opened meanwhile would still read as locked');
-  const own = { value: { source: 'vista', budgeted: 1, spent: 0, available: 1 }, at };
-  eq(budgetCacheAfterStop(own), own, "Vista's own count has no lock to honour and keeps its cache, as before");
-  eq(budgetCacheAfterStop(null), null, 'nothing cached: nothing to drop');
-  eq(budgetCacheAfterStop(undefined), undefined, 'never cached: left as it was');
-
   // stop() is inside mountDashboard (DOM-bound), so the call is pinned by name.
   const src = fs.readFileSync(path.join(__dirname, '../src/dashboard.js'), 'utf8');
   const stop = (src.match(/\n    stop\(\) \{([\s\S]*?)\n    \},/) || [])[1] || '';
   ok(stop.length > 0, 'sanity: the controller\'s stop() was found');
-  ok(/plugin\._budgetCache = budgetCacheAfterStop\(plugin\._budgetCache\)/.test(stop),
-    'stop() hands the cache through budgetCacheAfterStop');
+  ok(/plugin\._budgetCache = null;/.test(stop),
+    'stop() drops the cached figure: no subscriber is left to hear the lock close');
 }
 
 console.log(`budget-card OK (${checks} checks)`);

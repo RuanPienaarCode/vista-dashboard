@@ -49,7 +49,6 @@ const PATHS = [
   'Reminders.md',
   'Reference/Manuals.md', 'Reference/Tips & Tricks.md', 'Gym/Plans/Push day.md', 'Templates/Daily Note.md',
   'Notes/summit.jpg', 'Reference/guide.pdf',
-  'Budget/Settings.md', 'Budget/Categories/Food.md', 'Budget/Categories/Rent.md', 'Budget/Categories/Coffee budget.md', 'Budget/Accounts/Transaction Account.md',
   'Projects/Errands.md', 'Gym/Plans/Foundations.md', 'Gym/Plans/Run Base.md', 'Gym/Workouts/2026-09-01 Easy Run.md',
   'Rhythm/Areas/Health.md', 'Rhythm/Areas/Work.md', 'Rhythm/Areas/Home.md', 'Rhythm/Areas/Learning.md',
   'Rhythm/Practices/Stretch.md', 'Rhythm/Practices/Read 20 pages.md', 'Rhythm/Practices/Walk.md', 'Rhythm/Practices/Inbox zero.md', 'Rhythm/Practices/Plan a weekend outing.md', 'Rhythm/Practices/Call a friend.md',
@@ -81,19 +80,6 @@ TEXTS.set('Gym/Plans/Foundations.md', '---\nactive: true\n---\nIntro.\n\n## The 
 TEXTS.set('Gym/Plans/Run Base.md', '---\nparallel: true\n---\n## Easy Run (tue)\n- Run | 30 min\n## Long Run (sat)\n- Run | 60 min\n');
 TEXTS.set('Gym/Workouts/2026-09-01 Easy Run.md', '---\ndate: 2026-09-01\nplan: Run Base\nday: Easy Run\n---\n| x |\n');
 {
-  const B = 'Budget';
-  const d = new Date(now); const y = d.getFullYear(), mo = d.getMonth() + 1, day = d.getDate();
-  let py = y, pm = mo; if (day >= 22) { pm += 1; if (pm > 12) { pm = 1; py += 1; } }
-  const key = `${py}-${String(pm).padStart(2, '0')}`;
-  const t1 = iso(now - 3 * day * 0 - 2 * 86400000), t2 = iso(now - 5 * 86400000);
-  TEXTS.set(`${B}/Settings.md`, '---\nmonth_start_day: 22\ncurrency: "R"\n---\n');
-  TEXTS.set(`${B}/Categories/Food.md`, '---\ntype: food\n---\n'); TEXTS.set(`${B}/Categories/Rent.md`, '---\ntype: housing\n---\n'); TEXTS.set(`${B}/Categories/Coffee budget.md`, '---\ntype: treats\n---\n');
-  TEXTS.set(`${B}/Accounts/Transaction Account.md`, '---\ntype: current\n---\n');
-  TEXTS.set(`${B}/Budgets/${key}.md`, '| Category | Type | Amount | Notes |\n|---|---|--:|---|\n| Rent | housing | 12000.00 |  |\n| Food | food | 7000.00 |  |\n| Coffee budget | treats | 410.00 |  |\n');
-  TEXTS.set(`${B}/Transactions/Transaction Account/${iso(now).slice(0, 7)}.md`, `| Date | Description | Category | Amount | Excluded | Note |\n|---|---|---|--:|---|---|\n| ${t2} | Rent | Rent | -12000.00 |  |  |\n| ${t2} | Grocer | Food | -2140.55 |  |  |\n| ${t1} | Coffee shop | Coffee budget | -612.00 |  |  |\n| ${t1} | Market | Food | -1890.20 |  |  |\n`);
-  for (const p of [`${B}/Budgets/${key}.md`, `${B}/Transactions/Transaction Account/${iso(now).slice(0, 7)}.md`]) { const f = fileOf(p, 1); files.push(f); byPath.set(p, f); }
-}
-{
   /* The reminders note, shaped like the real one: sections, priorities, a
      time, a repeat, a done line and one with no date at all. */
   const d = n => iso(now + n * 86400000);
@@ -120,6 +106,23 @@ const TEXT = 'Part of [[Home]].\n\n- [ ] plan the week\n- [x] call the bank\n\nA
 
 const NUDGE_PATH = 'Reminders.md';
 const PRIO = { '🔺': 'highest', '⏫': 'high', '🔼': 'medium', '🔽': 'low', '⏬': 'lowest' };
+/* The Budget plugin's api (apiVersion 1), answering a payday month that
+   started on the 22nd, with the coffee budget over. */
+function makeBudgetApi() {
+  const d = new Date(now);
+  const start = new Date(d.getFullYear(), d.getMonth() - (d.getDate() >= 22 ? 0 : 1), 22);
+  const end = new Date(start.getFullYear(), start.getMonth() + 1, 21);
+  return {
+    apiVersion: 1,
+    onChange: () => () => {},
+    currentPeriod: async () => ({
+      start: iso(start.getTime()), end: iso(end.getTime()), asOf: iso(now), label: end.toLocaleString('en', { month: 'long' }),
+      currency: { symbol: 'R' }, budgeted: 19410, spent: 14980, left: 4430, noBudget: false,
+      over: [{ category: 'Coffee budget', budgeted: 410, spent: 520 }], notes: [],
+    }),
+  };
+}
+
 function makeRhythmApi() {
   const parse = text => {
     const out = [];
@@ -258,10 +261,12 @@ const app = {
   /* A stand-in for the Rhythm plugin: its headless api over the in-memory
      notes, so the Reminders, Today and calendar-events paths run Vista's real
      code here. Rhythm's own parser is richer; this is a harness, not a spec. */
-  plugins: { plugins: { rhythm: { api: makeRhythmApi() } }, manifests: { rhythm: { id: 'rhythm' } } },
+  /* ...and for the Budget plugin: its api's answer for this period, so the
+     Budget card runs Vista's real mapping. */
+  plugins: { plugins: { rhythm: { api: makeRhythmApi() }, 'budget-app': { api: makeBudgetApi() } }, manifests: { rhythm: { id: 'rhythm' }, 'budget-app': { id: 'budget-app' } } },
 };
 
-const settings = Object.assign({}, DEFAULT_SETTINGS, { name: 'Alex', journalFolder: 'Journal', journalTemplate: 'Templates/Daily Note', budgetFolder: 'Budget', weatherLocation: 'London' });
+const settings = Object.assign({}, DEFAULT_SETTINGS, { name: 'Alex', journalFolder: 'Journal', journalTemplate: 'Templates/Daily Note', weatherLocation: 'London' });
 if (q.get('bg')) settings.background = q.get('bg');
 if (q.get('theme') === 'light') settings.background = 'none';
 if (q.get('effect')) settings.effect = q.get('effect');

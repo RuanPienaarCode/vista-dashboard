@@ -47,7 +47,6 @@ const by = name => { const r = settings.find(x => x.name === name); assert.ok(r,
 (async () => {
   const cases = [
     ['Photo folder', 'photoFolder', ' /Dashboard//Backgrounds/ ', 'Dashboard/Backgrounds'],
-    ['Budget folder', 'budgetFolder', '\\Money\\Budget\\', 'Money/Budget'],
     ['Gym folder', 'gymFolder', '/Gym/', 'Gym'],
     ['Journal folder', 'journalFolder', ' Notes//Journal/ ', 'Notes/Journal'],
     ['Journal template', 'journalTemplate', '/Templates//Daily note', 'Templates/Daily note'],
@@ -59,12 +58,22 @@ const by = name => { const r = settings.find(x => x.name === name); assert.ok(r,
   assert.ok(normalizeCalls >= cases.length, 'values must go through obsidian\'s normalizePath');
 
   /* Blank stays blank (normalizePath("") would be "/", which is truthy). */
-  for (const [name, key] of [['Photo folder', 'photoFolder'], ['Budget folder', 'budgetFolder'], ['Journal folder', 'journalFolder'], ['Journal template', 'journalTemplate']]) {
+  for (const [name, key] of [['Photo folder', 'photoFolder'], ['Journal folder', 'journalFolder'], ['Journal template', 'journalTemplate']]) {
     await by(name).text('   ');
     assert.strictEqual(plugin.settings[key], '', `${name}: blank must stay '' (not '/')`);
   }
   await by('Gym folder').text('');
   assert.strictEqual(plugin.settings.gymFolder, 'Gym', 'a blank gym folder falls back to the plugin default');
+
+  /* Text boxes save once, shortly after the last keystroke — not per keystroke. */
+  {
+    const was = saved;
+    await new Promise(r => setTimeout(r, 500));
+    assert.strictEqual(saved, was + 1, 'a burst of text edits is one trailing save');
+    by('Journal folder').text('A'); by('Journal folder').text('AB');
+    tab._pending[0].flush();
+    assert.strictEqual(saved, was + 2, 'a pending save runs when flushed (the tab closing)');
+  }
 
   /* Negative control: the hand-rolled strip this replaced left a doubled slash in. */
   assert.strictEqual('Notes//Journal'.replace(/^\/+|\/+$/g, ''), 'Notes//Journal', 'sanity: the old strip does not collapse interior slashes');

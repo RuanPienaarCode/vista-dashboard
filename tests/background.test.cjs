@@ -22,8 +22,8 @@ assert.strictEqual(B.nextPhoto([], 'x'), null);
 assert.strictEqual(B.photoTitle('Dashboard/Backgrounds/jonatan-pie-night_road.jpg'), 'jonatan pie night road');
 assert.ok(B.GRADIENTS.length >= 4);
 assert.strictEqual(B.gradientPreset('nope'), B.GRADIENTS[0], 'unknown id → first preset');
-assert.strictEqual(B.gradientCss('nope'), B.gradientCss(B.GRADIENTS[0].id));
-assert.ok(B.gradientCss('ocean').includes('gradient'));
+assert.deepStrictEqual(B.gradientLayers('nope'), B.gradientLayers(B.GRADIENTS[0].id));
+assert.ok(B.gradientLayers('ocean').image.includes('gradient'));
 
 /* ---- every preset must actually paint: no bare colour at the top level of
    the image list, or the browser drops the whole background-image rule and
@@ -47,7 +47,7 @@ for (const g of B.GRADIENTS) {
   }
   if (g.color) assert.ok(/^#|^rgb|^hsl/.test(g.color), `${g.id}: color must be a real colour value`);
 }
-/* the historical bug: gradientCss() used to hand that same bare colour to
+/* the historical bug: a joined string handed that same bare colour to
    background-image directly — assert the split values never do. */
 for (const g of B.GRADIENTS) {
   assert.ok(!/,\s*#[0-9a-f]{3,8}\s*$/i.test(B.gradientLayers(g.id).image), `${g.id}: image must not end in a bare colour`);

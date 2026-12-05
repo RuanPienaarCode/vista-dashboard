@@ -2,15 +2,14 @@
 /* The dashboard's controller, one per view: it owns the state, search, stats,
    the Rhythm / Budget / Tasks reads and their races, the background and the
    effect, and what every tap does. React and Chakra UI v3 draw it
-   (src/ui/App.jsx, mounted by src/ui/mount.jsx); each render*() below tells
-   the screen to draw again from `state`, which it reads through
-   useSyncExternalStore. The preview harness runs the same code. */
+   (src/ui/App.jsx, mounted by src/ui/mount.jsx); emit() tells the screen to
+   draw again from `state`, which it reads through useSyncExternalStore. The preview harness runs the same code. */
 
 const obsidian = require('obsidian');
 const { Notice, Platform, Menu } = obsidian;
 const D = require('./dates');
 const S = require('./search');
-const { computeStats, fmtNum, fmtBytes } = require('./stats');
+const { computeStats, noteCounts } = require('./stats');
 const B = require('./background');
 const E = require('./effects');
 const T = require('./tiles');
@@ -70,9 +69,7 @@ function mergeWidgetOrder(fullOrder, visible) {
                 reasoning), and it cannot draw an overflow mark either.
      figure   — left to spend, or over budget when negative, as before.
    An older Budget plugin sends neither flag, which reads as `figure` —
-   exactly what this card did before the two existed. Vista's own reader
-   (src/budget.js's computeBudget) sends noBudget too, by the Budget
-   plugin's own test, and never `locked` — it has no lock to honour. */
+   exactly what this card did before the two existed. */
 function budgetHeadline(b) {
   /* Defence in depth: renderBudget prints `b.error` before it ever asks, but
      an error value must never reach the figure branch below (it carries no
@@ -84,25 +81,11 @@ function budgetHeadline(b) {
   return { state: 'figure', amount: Math.abs(b.available), label: over ? 'Over budget' : 'Left to spend', over, meter: true };
 }
 
-/* The Budget card's 60-second cache, as a dashboard stops. A figure from the
-   Budget plugin is only as current as the onChange subscription that hears
-   its lock close (see start()), and that subscription ends with this
-   dashboard — so its figure is dropped, or a dashboard opened inside the
-   minute would show again a figure cached before the splash closed. A cached
-   lock goes too, or a gate opened meanwhile would still read as locked.
-   Vista's own count has no lock to honour and keeps its cache as before. */
-function budgetCacheAfterStop(cache) {
-  return cache && cache.value && cache.value.source === 'budget-app' ? null : cache;
-}
-
-/* Does the Budget card belong on the page? Vista's own reader needs a folder
-   with a Settings.md; the Budget plugin's api needs only the plugin. So a
-   budget-app user with the folder setting left blank still gets the card —
-   including its locked / switched-off / can't-share states, which print no
-   figure — and only an install of neither gets nothing. */
+/* Does the Budget card belong on the page? Wherever the Budget plugin is
+   installed, including its locked / switched-off / can't-share states, which
+   print no figure. Not installed: no card. */
 function showBudgetCard(app, s) {
-  if (s.showBudget === false) return false;
-  return BG.budgetAvailable(app, s.budgetFolder) || BG.budgetAppStatus(app).kind !== 'absent';
+  return s.showBudget !== false && BG.budgetAppStatus(app).kind !== 'absent';
 }
 
 /* The note for a task the Tasks lane refused to tick, in one place so the
@@ -186,7 +169,7 @@ function mountDashboard(view) {
   /* Nodes the React screen hands back (src/ui/App.jsx): the popups' outside-
      click checks, focus, the canvas, and the drags read them. */
   const refs = {};
-  let fx = null, searchTimer = null, contentTimer = null, statsTimer = null, rhythmTimer = null, budgetTimer = null, nudgeTimer = null, unsubscribeBudgetApi = null, stopped = false;
+  let fx = null, searchTimer = null, contentTimer = null, statsTimer = null, rhythmTimer = null, nudgeTimer = null, unsubscribeBudgetApi = null, stopped = false;
   /* Which Budget plugin instance we are subscribed to, and a counter that goes
      up whenever that instance changes: a read that started against the old
      one must not land on the card (see gatherBudget). */
@@ -213,9 +196,7 @@ function mountDashboard(view) {
   let lastRenderDay = D.todayISO();
   let unmountUi = null, ro = null, mo = null;
 
-  /* ---- the screen subscribes here ---------------------------------------
-     Every render*() below used to rebuild its part of the DOM; now each one
-     tells the screen to draw again from `state`. */
+  /* ---- the screen subscribes here: emit() redraws it from `state` ------- */
   const listeners = new Set();
   let version = 0;
   function emit() { version++; for (const fn of Array.from(listeners)) fn(); }
@@ -261,9 +242,6 @@ function mountDashboard(view) {
   }
 
   /* ---- header ----------------------------------------------------------- */
-
-  /* The greeting, the date and the clock are drawn from the time at render. */
-  function renderHeader() { emit(); }
 
   function vaultName() {
     try { return app.vault.getName ? app.vault.getName() : ''; } catch (e) { return ''; }
@@ -745,7 +723,6 @@ function mountDashboard(view) {
     return T.groupTiles(tiles).map(g => ({ group: g.group, indices: g.tiles.map(t => tiles.indexOf(t)) }));
   }
 
-  function renderTiles() { emit(); }
 
   function tileClick(t, index, e) {
     if (tileDragged.has(index)) { tileDragged.delete(index); return; }
@@ -877,12 +854,11 @@ function mountDashboard(view) {
     if (c.has(g)) c.delete(g); else c.add(g);
     settings().collapsed = [...c];
     try { await plugin.saveSettings(); } catch (e) { console.error('vista collapse', e); }
-    renderTiles();
+    emit();
   }
 
   /* ---- tasks due today and overdue --------------------------------------- */
 
-  function renderTasks() { emit(); }
 
   function openTaskDashboard() {
     if (!A.resolveNote(app, 'Task Dashboard')) new Notice('Vista: no "Task Dashboard" note to open.');
@@ -898,15 +874,15 @@ function mountDashboard(view) {
 
   async function tickTask(item) {
     state.hidden.add(item.path + ':' + item.raw);
-    renderTasks();
+    emit();
     try {
       /* A result object, not a boolean: a refused tick (a 🔁 task with no
          Tasks API, a changed line, a gone note) says why, and must put the row
          back rather than report "Done." */
       const r = await TK.toggleTask(app, item);
-      if (!r.ok) { state.hidden.delete(item.path + ':' + item.raw); renderTasks(); new Notice(taskRefusedNotice(r)); return; }
+      if (!r.ok) { state.hidden.delete(item.path + ':' + item.raw); emit(); new Notice(taskRefusedNotice(r)); return; }
       new Notice(TK.tasksApi(app) ? 'Done (through Tasks).' : 'Done.');
-    } catch (e) { console.error('vista task', e); state.hidden.delete(item.path + ':' + item.raw); renderTasks(); new Notice('Vista: could not update that task.'); }
+    } catch (e) { console.error('vista task', e); state.hidden.delete(item.path + ':' + item.raw); emit(); new Notice('Vista: could not update that task.'); }
   }
 
   /* ---- reminders, from Rhythm -------------------------------------------- */
@@ -914,7 +890,6 @@ function mountDashboard(view) {
   /* Everything due, topped up with what is next. Reading, ticking and
      snoozing all go through Rhythm's api (src/rhythm-api.js) — Vista never
      opens the reminders note. */
-  function renderNudge() { emit(); }
 
   /* Tapping a reminder opens what the line actually says, and the few things
      worth doing about it from here. Every write still goes through Rhythm. */
@@ -961,14 +936,14 @@ function mountDashboard(view) {
   async function tickNudge(item) {
     const key = 'nudge:' + NU.keyOf(item);
     state.hidden.add(key);
-    renderNudge();
+    emit();
     try {
       const res = await RA.tickReminder(RA.getRhythmApi(app), item, D.todayISO());
-      if (!res.ok) { state.hidden.delete(key); renderNudge(); new Notice(NU.tickRefusedNotice(res)); scheduleNudge(400); return; }
+      if (!res.ok) { state.hidden.delete(key); emit(); new Notice(NU.tickRefusedNotice(res)); scheduleNudge(400); return; }
       new Notice('Done (through Rhythm).');
     } catch (e) {
       console.error('vista nudge tick', e);
-      state.hidden.delete(key); renderNudge();
+      state.hidden.delete(key); emit();
       new Notice('Vista: could not tick that reminder.');
       return;
     }
@@ -1008,7 +983,7 @@ function mountDashboard(view) {
       if (state.nudgeQueued) { state.nudgeQueued = false; again = true; }
       if (!stopped) {
         /* Before the first paint there is nothing to redraw: renderAll follows. */
-        if (uiReady) { if (before !== nudgeShown()) renderCols(); else if (nudgeShown()) renderNudge(); }
+        if (uiReady) { if (before !== nudgeShown()) renderCols(); else if (nudgeShown()) emit(); }
         if (again) gatherNudge(true);
       }
     }
@@ -1026,11 +1001,9 @@ function mountDashboard(view) {
 
   /* ---- next gym session --------------------------------------------------- */
 
-  function renderGym() { emit(); }
 
   /* ---- budget, from the Budget plugin's files --------------------------- */
 
-  function renderBudget() { emit(); }
 
   /* The Budget plugin builds a NEW api object each time it is reloaded,
      switched off and on, or updated; a subscription made to the old one never
@@ -1062,38 +1035,27 @@ function mountDashboard(view) {
        flight is not dropped: it is queued and the read goes round again. */
     if (state.budgetBusy) { if (force) state.budgetQueued = true; return; }
     const cached = plugin._budgetCache;
-    if (!force && BG.budgetCacheUsable(cached, app, Date.now(), STATS_FRESH_MS)) { state.budget = cached.value; renderBudget(); return; }
+    if (!force && BG.budgetCacheUsable(cached, app, Date.now(), STATS_FRESH_MS)) { state.budget = cached.value; emit(); return; }
     state.budgetBusy = true;
     const api = BG.budgetAppStatus(app).api, epoch = budgetEpoch;
-    renderBudget();
+    emit();
     let again = false;
     try {
-      let value = await BG.currentBudget(app, settings().budgetFolder);
+      const value = await BG.currentBudget(app);
       /* The instance changed while we were reading: this value came from the
          old one. Discard it and read again. */
       if (epoch !== budgetEpoch) { again = true; return; }
-      /* The Budget plugin is running but has no budget set up (its api answered
-         null), and Vista has no folder of its own to fall back on: say so,
-         rather than let the empty reader print a "nothing budgeted" card. */
-      if (api && value && value.source === 'vista' && !BG.budgetAvailable(app, settings().budgetFolder)) {
-        value = { source: 'budget-app', unavailable: 'unset', error: 'Budget has no budget set up yet. Open Budget to start one.' };
-      }
       state.budget = value;
       plugin._budgetCache = { value, at: Date.now(), api };
     } catch (e) {
       console.error('vista budget', e);
       if (epoch !== budgetEpoch) again = true;
-      else state.budget = { error: 'Could not read the budget files. See the console.' };
+      else state.budget = { error: 'Could not read the budget. See the console.' };
     } finally {
       state.budgetBusy = false;
       if (state.budgetQueued) { state.budgetQueued = false; again = true; }
-      if (!stopped) { renderBudget(); if (again) gatherBudget(true); }
+      if (!stopped) { emit(); if (again) gatherBudget(true); }
     }
-  }
-
-  function scheduleBudget() {
-    if (budgetTimer) clearTimeout(budgetTimer);
-    budgetTimer = setTimeout(() => { budgetTimer = null; if (!stopped && settings().showBudget !== false) gatherBudget(true); }, 3000);
   }
 
   /* ---- today, from Rhythm ----------------------------------------------- */
@@ -1129,10 +1091,9 @@ function mountDashboard(view) {
     await rhythmToday();
     if (stopped) return;
     dropSettled(state.rhythmPending, settled);
-    if (before !== rhythmShown()) renderCols(); else renderRhythm();
+    if (before !== rhythmShown()) renderCols(); else emit();
   }
 
-  function renderRhythm() { emit(); }
 
   /* `row` is the focus row as Rhythm gave it; its `ref` goes straight back
      and Rhythm re-checks it before it writes. */
@@ -1140,8 +1101,8 @@ function mountDashboard(view) {
     const name = row.name;
     const entry = { on, settled: false };
     state.rhythmPending.set(name, entry);
-    renderRhythm();
-    const undo = () => { if (state.rhythmPending.get(name) === entry) state.rhythmPending.delete(name); renderRhythm(); };
+    emit();
+    const undo = () => { if (state.rhythmPending.get(name) === entry) state.rhythmPending.delete(name); emit(); };
     try {
       const res = await RH.tickPractice(RA.getRhythmApi(app), row, on);
       if (!res.ok) {
@@ -1238,9 +1199,7 @@ function mountDashboard(view) {
     if (show.nudge) gatherNudge(false);
   }
 
-  function renderRecent() { emit(); }
 
-  function renderStats() { emit(); }
 
   function showOrphans() {
     const st = state.stats;
@@ -1259,26 +1218,37 @@ function mountDashboard(view) {
     if (!force && cached && Date.now() - cached.at < STATS_FRESH_MS) {
       state.stats = cached.stats;
       if (plugin._sideCache) { state.tasks = plugin._sideCache.tasks; state.gym = plugin._sideCache.gym; }
-      renderStats();
+      emit();
       return;
     }
     state.statsBusy = true;
-    renderStats();
+    emit();
     try {
       const files = app.vault.getFiles();
-      const cache = plugin._textCache || (plugin._textCache = new Map());
-      const texts = new Map();
+      /* Per note, keyed by mtime: what it adds to the totals and its open
+         tasks with a due date. Only a note whose mtime moved is read and
+         scanned again; the note's text itself is not kept. */
+      const cache = plugin._noteCache || (plugin._noteCache = new Map());
       const md = files.filter(f => f.extension === 'md');
+      const gymNorm = obsidian.normalizePath(settings().gymFolder || 'Gym');
+      const gymPrefix = gymNorm === '/' ? '' : gymNorm + '/';
+      const gymTexts = new Map();
+      const seen = new Set();
       for (let i = 0; i < md.length; i++) {
         const f = md[i];
         const mtime = f.stat ? f.stat.mtime : 0;
-        const c = cache.get(f.path);
-        if (c && c.mtime === mtime) texts.set(f.path, c.text);
-        else { const text = await app.vault.cachedRead(f); cache.set(f.path, { mtime, text }); texts.set(f.path, text); }
+        let c = cache.get(f.path);
+        const isGym = f.path.startsWith(gymPrefix + 'Plans/') || f.path.startsWith(gymPrefix + 'Workouts/');
+        if (!c || c.mtime !== mtime || isGym) {
+          const text = await app.vault.cachedRead(f);
+          if (!c || c.mtime !== mtime) { c = Object.assign({ mtime, due: TK.dueTasksIn(f.path, text) }, noteCounts(text)); cache.set(f.path, c); }
+          if (isGym) gymTexts.set(f.path, text);
+        }
+        seen.add(f.path);
         if (i % 40 === 39) await tick();
         if (stopped) return;
       }
-      for (const k of [...cache.keys()]) if (!texts.has(k)) cache.delete(k);
+      for (const k of [...cache.keys()]) if (!seen.has(k)) cache.delete(k);
       const tagCounts = {};
       for (const f of md) {
         let fc = null;
@@ -1292,24 +1262,25 @@ function mountDashboard(view) {
         files: files.map(f => ({ path: f.path, extension: f.extension, ctime: f.stat ? f.stat.ctime : 0, mtime: f.stat ? f.stat.mtime : 0, size: f.stat ? f.stat.size : 0 })),
         resolvedLinks: app.metadataCache.resolvedLinks || {},
         unresolvedLinks: app.metadataCache.unresolvedLinks || {},
-        tagCounts, texts, now: Date.now(), journalFolder: settings().journalFolder,
+        tagCounts, counts: cache.values(), now: Date.now(), journalFolder: settings().journalFolder,
       });
       state.stats = stats;
       plugin._statsCache = { stats, at: Date.now() };
       /* A reminder is one task line, and the Reminders card is already
          showing it — two cards saying the same thing is worse than either. */
       const notePath = settings().showNudge !== false ? RA.reminderNotePath(RA.getRhythmApi(app)) : '';
-      const owned = notePath ? new Set([notePath]) : null;
-      state.tasks = TK.scanTasks(texts, D.todayISO(), settings().tasksGlobalFilter, owned);
+      const items = [];
+      for (const [path, c] of cache) if (path !== notePath) items.push(...c.due);
+      state.tasks = TK.splitDue(items, D.todayISO(), settings().tasksGlobalFilter);
       state.hidden = new Set();
-      state.gym = GY.gymFromTexts(texts, settings().gymFolder, D.todayISO());
+      state.gym = GY.gymFromTexts(gymTexts, settings().gymFolder, D.todayISO());
       plugin._sideCache = { tasks: state.tasks, gym: state.gym, at: Date.now() };
-      if (!stopped) { renderTasks(); renderGym(); }
+      if (!stopped) emit();
     } catch (e) {
       console.error('vista stats', e);
     } finally {
       state.statsBusy = false;
-      if (!stopped) renderStats();
+      if (!stopped) emit();
     }
   }
 
@@ -1322,6 +1293,19 @@ function mountDashboard(view) {
 
   function refreshPhotos() {
     state.photos = B.listPhotos(app.vault.getFiles().map(f => f.path), settings().photoFolder);
+  }
+
+  /* The photo the shuffle button moved to, and the photo settings it was
+     chosen under. A refresh (any saved change, a sync from another device)
+     keeps it while those settings are the same and the photo is still there;
+     changing the folder, the mode or the fixed photo picks afresh. */
+  let shuffled = null;
+  const photoSettingsKey = () => { const s = settings(); return [s.background, s.photoFolder, s.photoMode, s.photo].join('|'); };
+
+  function keptPhoto() {
+    if (!shuffled || shuffled.key !== photoSettingsKey()) { shuffled = null; return undefined; }
+    refreshPhotos();
+    return state.photos.includes(shuffled.path) ? shuffled.path : undefined;
   }
 
   function choosePhoto() {
@@ -1430,8 +1414,6 @@ function mountDashboard(view) {
   /* ---- lifecycle -------------------------------------------------------- */
 
   function renderAll() {
-    renderHeader();
-    renderTiles();
     renderCols();
     renderFoot();
     applyBackground();
@@ -1440,7 +1422,7 @@ function mountDashboard(view) {
     loadWeather(false);
   }
 
-  /* renderHeader() runs every 15s, but everything else on the page is drawn
+  /* emit() runs every 15s, but everything else on the page is drawn
      once and left — Rhythm, Tasks, Gym, Reminders, Budget and the calendar's
      "today" all freeze at whatever day it was when they were last rendered.
      Left open across midnight, every one of those reads as yesterday: a
@@ -1467,7 +1449,7 @@ function mountDashboard(view) {
 
   /* Resuming from the background: the 15s tick did not run while we were
      away, so the clock would otherwise show the time we left. */
-  function onVisible() { if (!stopped && document.visibilityState === 'visible') { renderHeader(); checkDateRollover(); } }
+  function onVisible() { if (!stopped && document.visibilityState === 'visible') { emit(); checkDateRollover(); } }
 
   /* What the React screen (src/ui/App.jsx) reads and calls. */
   const ui = {
@@ -1521,33 +1503,28 @@ function mountDashboard(view) {
         view.registerEvent(app.vault.on('create', onVault));
         view.registerEvent(app.vault.on('delete', onVault));
         view.registerEvent(app.vault.on('rename', onVault));
-        view.registerEvent(app.vault.on('modify', file => {
-          scheduleStats();
-          if (!file || !file.path) return;
-          if (file.path.startsWith((settings().budgetFolder || '') + '/')) scheduleBudget();
-        }));
+        view.registerEvent(app.vault.on('modify', () => scheduleStats()));
         if (app.metadataCache && app.metadataCache.on) view.registerEvent(app.metadataCache.on('changed', () => {
           /* A note's aliases may have changed: the search index holds them, so
              mark it dirty. It is rebuilt on the next search, not on every
              keystroke of an edit elsewhere. */
           state.entries = [];
         }));
-        if (app.workspace && app.workspace.on) view.registerEvent(app.workspace.on('file-open', () => { if (!stopped) renderRecent(); }));
+        if (app.workspace && app.workspace.on) view.registerEvent(app.workspace.on('file-open', () => { if (!stopped) emit(); }));
         /* Coming back to the app (mobile especially) doesn't always pass
            through the 15s tick before the user sees the page again. */
         if (app.workspace.on) view.registerEvent(app.workspace.on('active-leaf-change', () => { if (!stopped) checkDateRollover(); }));
         /* Obsidian switched between light and dark (or another theme). */
         if (app.workspace.on) view.registerEvent(app.workspace.on('css-change', () => { if (!stopped) syncTheme(); }));
       }
-      /* The Budget plugin says when its own data reloaded — independent of
-         Vista's budgetFolder setting, which the modify watcher above relies on.
+      /* The Budget plugin says when its own data changed (api.onChange).
          syncBudgetApi() subscribes, and re-subscribes if the plugin is reloaded. */
       syncBudgetApi();
       if (view.registerInterval) view.registerInterval(window.setInterval(() => {
         if (stopped) return;
-        renderHeader(); checkDateRollover();
+        emit(); checkDateRollover();
         /* The Budget plugin may have been reloaded since the last read. */
-        if (syncBudgetApi() && settings().showBudget !== false) { renderBudget(); gatherBudget(true); }
+        if (syncBudgetApi() && settings().showBudget !== false) { emit(); gatherBudget(true); }
         /* ...and so may the Rhythm plugin (reloaded, switched off or on). */
         if (syncRhythm()) onRhythmSwapped();
       }, 15000));
@@ -1566,9 +1543,12 @@ function mountDashboard(view) {
       if (contentTimer) clearTimeout(contentTimer);
       if (statsTimer) clearTimeout(statsTimer);
       if (rhythmTimer) clearTimeout(rhythmTimer);
-      if (budgetTimer) clearTimeout(budgetTimer);
       if (typeof unsubscribeBudgetApi === 'function') { try { unsubscribeBudgetApi(); } catch (e) { /* the Budget plugin may already be gone */ } unsubscribeBudgetApi = null; }
-      plugin._budgetCache = budgetCacheAfterStop(plugin._budgetCache);
+      /* The cached figure is only as current as the onChange subscription that
+         hears the Budget plugin's lock close, and that ends here: drop it, or
+         a dashboard opened inside the minute could show a figure the lock now
+         hides (or a lock the user has since opened). */
+      plugin._budgetCache = null;
       if (nudgeTimer) clearTimeout(nudgeTimer);
       rhythmLink.stop();
       if (ro) { ro.disconnect(); ro = null; }
@@ -1579,13 +1559,15 @@ function mountDashboard(view) {
       listeners.clear();
       root.classList.remove('vs-root');
     },
-    refresh() { if (stopped) return; renderHeader(); renderTiles(); renderCols(); renderFoot(); applyBackground(); applyEffect(); loadWeather(false); },
+    refresh() { if (stopped) return; renderCols(); renderFoot(); applyBackground(keptPhoto()); applyEffect(); loadWeather(false); },
     focusSearch() { if (refs.searchInput) { refs.searchInput.focus(); refs.searchInput.select(); } },
     nextPhoto() {
       if (settings().background !== 'photos') return;
       refreshPhotos();
       const next = B.nextPhoto(state.photos, state.photo);
-      if (next) applyBackground(next);
+      if (!next) return;
+      shuffled = { path: next, key: photoSettingsKey() };
+      applyBackground(next);
     },
     async cycleEffect() {
       const ids = E.TYPES.map(t => t.id);
@@ -1600,6 +1582,6 @@ function mountDashboard(view) {
 }
 
 module.exports = {
-  mountDashboard, dayTapAction, mergeWidgetOrder, budgetHeadline, budgetCacheAfterStop,
+  mountDashboard, dayTapAction, mergeWidgetOrder, budgetHeadline,
   showBudgetCard, taskRefusedNotice, rhythmRefusedNotice, rhythmUnavailableText, overlayPending, settledPending, dropSettled,
 };
