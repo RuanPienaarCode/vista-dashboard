@@ -43,7 +43,7 @@ const texts = new Map([
   ['Diary/Task Dashboard.md', 'Two words'],
 ]);
 const s = ST.computeStats({
-  files, texts, now,
+  files, counts: [...texts.values()].map(ST.noteCounts), now,
   resolvedLinks: { 'Home.md': { 'Diary/Task Dashboard.md': 2, 'Diary/Journal/2026-09-12.md': 1 } },
   unresolvedLinks: { 'Home.md': { 'Missing Note': 1 }, 'Orphan.md': { 'Missing Note': 1, 'Other': 1 } },
   tagCounts: { '#a': 3, '#b': 1 },

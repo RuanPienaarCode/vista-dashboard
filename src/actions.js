@@ -6,6 +6,7 @@
 const { Notice, normalizePath } = require('obsidian');
 const { todayISO, pad } = require('./dates');
 const { splitEol, joinEol, dominantEol, insertLinesAfter } = require('./tasks');
+const { SAFE_URL_RE, LINK_RULE } = require('./tiles');
 
 function openMode(settings) { return settings.openIn === 'same' ? false : 'tab'; }
 
@@ -352,9 +353,6 @@ async function captureToJournal(app, settings, text) {
   return f;
 }
 
-/* The only schemes a link tile may open. An allowlist, so `javascript:`,
-   `data:`, `file:` and anything else never reach window.open. */
-const SAFE_URL_RE = /^(?:https?|obsidian|mailto):/i;
 
 async function runTile(app, settings, tile, forceMode) {
   try {
@@ -367,7 +365,7 @@ async function runTile(app, settings, tile, forceMode) {
         /* validateTile checked this when the tile was edited, but data.json
            can be hand-edited (or synced from elsewhere): re-check at run time. */
         const url = String(tile.target || '').trim();
-        if (!SAFE_URL_RE.test(url)) { new Notice('Vista: that link isn\'t allowed. Only web, obsidian: and mailto: links open from a tile.'); return false; }
+        if (!SAFE_URL_RE.test(url)) { new Notice('Vista: that link isn\'t allowed. ' + LINK_RULE); return false; }
         window.open(url);
         return true;
       }

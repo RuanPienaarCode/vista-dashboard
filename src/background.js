@@ -67,11 +67,4 @@ function gradientLayers(id) {
   return { image: g.image, color: g.color || '' };
 }
 
-/* Back-compat single string, for anything that only wants one CSS value
-   (e.g. a settings preview swatch). Not for backgroundImage on a real layer. */
-function gradientCss(id) {
-  const g = gradientPreset(id);
-  return g.color ? `${g.image}, ${g.color}` : g.image;
-}
-
-module.exports = { listPhotos, pickPhoto, nextPhoto, photoTitle, isImagePath, GRADIENTS, gradientPreset, gradientLayers, gradientCss };
+module.exports = { listPhotos, pickPhoto, nextPhoto, photoTitle, isImagePath, GRADIENTS, gradientPreset, gradientLayers };

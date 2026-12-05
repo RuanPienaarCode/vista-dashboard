@@ -36,6 +36,9 @@ assert.strictEqual(T.validateTile({ kind: 'daily' }), null);
 assert.ok(T.validateTile({ kind: 'url', target: 'example.com' }));
 assert.strictEqual(T.validateTile({ kind: 'url', target: 'https://example.com' }), null);
 assert.strictEqual(T.validateTile({ kind: 'url', target: 'obsidian://rhythm?tab=today' }), null);
+/* the editor allows exactly what runTile opens (src/actions.js) */
+assert.strictEqual(T.validateTile({ kind: 'url', target: 'mailto:me@example.com' }), null);
+assert.ok(T.validateTile({ kind: 'url', target: 'javascript:alert(1)' }));
 
 const g = T.groupTiles([{ group: 'Areas', label: 'a' }, { group: 'Apps', label: 'b' }, { group: 'Areas', label: 'c' }, { group: 'Zzz', label: 'd' }]);
 assert.deepStrictEqual(g.map(x => x.group), ['Apps', 'Areas']);

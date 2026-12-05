@@ -991,12 +991,8 @@ function BudgetCard() {
      names it, in the hero's own word for that figure. */
   const sub = (h.state === 'noBudget' ? 'Total spent' : `${BG.money(b.spent, b.currency)} spent of ${BG.money(b.budgeted, b.currency)}`)
     + (b.daysLeft > 0 ? ` · ${b.daysLeft} day${b.daysLeft === 1 ? '' : 's'} left` : '');
-  /* The Budget plugin's own figure carries its hero's caveats as sentences;
-     Vista's fallback count names what it left out. */
-  const fromApp = b.source === 'budget-app';
-  const notes = fromApp ? (b.notes || []).slice() : [];
-  if (!fromApp && b.uncategorised) notes.push(`${b.uncategorised} uncategorised`);
-  if (!fromApp && b.foreign) notes.push(`${b.foreign} foreign-currency rows left out`);
+  /* The Budget plugin's figure carries its hero's caveats as sentences. */
+  const notes = b.notes || [];
   return (
     <Card k="budget" cls="vs-budget">
       {head}
@@ -1023,7 +1019,7 @@ function BudgetCard() {
           {b.overCats.length > 3 ? <Box className="vs-budget-over-more" fontSize="11.5px" color={t.faint}>{`+${b.overCats.length - 3} more over`}</Box> : null}
         </Flex>
       ) : null}
-      <CardFoot>{(fromApp ? `From Budget, as of ${b.asOfLabel}` : `Vista's own count from the Budget files, as of ${b.asOfLabel}`) + (notes.length ? ' · ' + notes.join(' · ') : '')}</CardFoot>
+      <CardFoot>{`From Budget, as of ${b.asOfLabel}` + (notes.length ? ' · ' + notes.join(' · ') : '')}</CardFoot>
     </Card>
   );
 }

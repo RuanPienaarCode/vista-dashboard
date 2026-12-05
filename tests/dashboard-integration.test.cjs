@@ -14,18 +14,15 @@ require('./_stub.cjs');
 const DB = require('../src/dashboard');
 const SRC = fs.readFileSync(path.join(__dirname, '../src/dashboard.js'), 'utf8');
 
-/* ---- showBudgetCard: the card follows the Budget PLUGIN, not only the folder ---- */
-const mkApp = ({ plugins, manifests, files } = {}) => ({
-  plugins: { plugins: plugins || {}, manifests: manifests || {} },
-  vault: { getFileByPath: p => ((files || []).includes(p) ? { path: p } : null) },
-});
+/* ---- showBudgetCard: the card follows the Budget PLUGIN ---- */
+const mkApp = ({ plugins, manifests } = {}) => ({ plugins: { plugins: plugins || {}, manifests: manifests || {} }, vault: {} });
 const api = { apiVersion: 1, currentPeriod: async () => null, onChange: () => () => {} };
-assert.strictEqual(DB.showBudgetCard(mkApp(), { showBudget: true, budgetFolder: '' }), false, 'nothing installed, no folder: no card');
-assert.strictEqual(DB.showBudgetCard(mkApp({ files: ['Budget/Settings.md'] }), { budgetFolder: 'Budget' }), true, 'Vista\'s own reader with a real folder');
-assert.strictEqual(DB.showBudgetCard(mkApp({ files: ['Budget/Settings.md'] }), { showBudget: false, budgetFolder: 'Budget' }), false, 'switched off wins');
-assert.strictEqual(DB.showBudgetCard(mkApp({ plugins: { 'budget-app': { api } } }), { budgetFolder: '' }), true, 'budget-app ready, blank folder: card');
-assert.strictEqual(DB.showBudgetCard(mkApp({ manifests: { 'budget-app': {} } }), { budgetFolder: '' }), true, 'budget-app installed but off: card (it says so)');
-assert.strictEqual(DB.showBudgetCard(mkApp({ plugins: { 'budget-app': {} } }), { budgetFolder: '' }), true, 'budget-app running without an api: card (it says so)');
+assert.strictEqual(DB.showBudgetCard(mkApp(), { showBudget: true }), false, 'not installed: no card');
+assert.strictEqual(DB.showBudgetCard({ vault: {} }, {}), false, 'no plugin registry at all: no card');
+assert.strictEqual(DB.showBudgetCard(mkApp({ plugins: { 'budget-app': { api } } }), {}), true, 'budget-app ready: card');
+assert.strictEqual(DB.showBudgetCard(mkApp({ plugins: { 'budget-app': { api } } }), { showBudget: false }), false, 'switched off wins');
+assert.strictEqual(DB.showBudgetCard(mkApp({ manifests: { 'budget-app': {} } }), {}), true, 'budget-app installed but off: card (it says so)');
+assert.strictEqual(DB.showBudgetCard(mkApp({ plugins: { 'budget-app': {} } }), {}), true, 'budget-app running without an api: card (it says so)');
 
 /* ---- budgetHeadline never turns an error value into a figure ---- */
 assert.deepStrictEqual(DB.budgetHeadline({ error: 'x', source: 'budget-app', unavailable: 'failed' }), { state: 'error' });

@@ -68,9 +68,9 @@ const { DEFAULT_SETTINGS } = require('../src/constants');
 
   /* ---- a user's saved settings are never replaced by the defaults -------- */
   const mine = [{ label: 'Mine', icon: 'home', kind: 'note', target: 'Mine', group: 'Areas' }];
-  const kept = await run({ tiles: mine, weatherLocation: 'Durban', budgetFolder: 'Money/B', journalFolder: 'J', gymFolder: 'Fit', journalTemplate: 'T/D' });
+  const kept = await run({ tiles: mine, weatherLocation: 'Durban', journalFolder: 'J', gymFolder: 'Fit', journalTemplate: 'T/D' });
   assert.deepStrictEqual(kept.tiles, mine);
-  assert.strictEqual(kept.weatherLocation, 'Durban'); assert.strictEqual(kept.budgetFolder, 'Money/B');
+  assert.strictEqual(kept.weatherLocation, 'Durban');
   assert.strictEqual(kept.journalFolder, 'J'); assert.strictEqual(kept.gymFolder, 'Fit'); assert.strictEqual(kept.journalTemplate, 'T/D');
   assert.strictEqual((await run({ weatherLocation: '' })).weatherLocation, '', 'a place the user cleared stays cleared');
 
