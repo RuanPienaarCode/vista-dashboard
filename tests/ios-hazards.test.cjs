@@ -24,6 +24,7 @@ for (const f of fs.readdirSync(srcDir, { recursive: true }).map(String).filter(f
   assert.ok(!text.includes('(?<'), `${f}: lookbehind/named-group regex literal — iOS 15 fatal`);
   assert.ok(!NODE_REQUIRES.test(text), `${f}: Node API require — mobile fatal`);
   assert.ok(!/\.innerHTML\s*=/.test(text), `${f}: innerHTML assignment — build DOM instead`);
+  assert.ok(!/(^|[^.\w])fetch\(/.test(code), `${f}: bare fetch() — use obsidian.requestUrl (no CORS, works on mobile)`);
 }
 
 const bundlePath = path.join(root, 'main.js');
