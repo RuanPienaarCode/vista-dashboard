@@ -268,8 +268,7 @@ function mountDashboard(view) {
   const WEATHER_FRESH_MS = 30 * 60 * 1000;
 
   function requestJson(url) {
-    if (typeof obsidian.requestUrl === 'function') return obsidian.requestUrl({ url }).then(r => r.json);
-    return fetch(url).then(r => r.json());
+    return obsidian.requestUrl({ url }).then(r => r.json);
   }
 
   /* The forecast to draw: this view's own, if it is for the place and unit
